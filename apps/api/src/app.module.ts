@@ -1,10 +1,12 @@
 import { Module } from '@nestjs/common';
-import { AppController } from './app.controller';
-import { AppService } from './app.service';
+import { GameGateway } from './game/game.gateway';
+import { GameService } from './game/game.service';
+import { RoomController } from './game/room.controller';
+import { JudgeService } from './judge/judge.service';
+import { QuestionService } from './question/question.service';
 
 @Module({
-  imports: [],
-  controllers: [AppController],
-  providers: [AppService],
+  controllers: [RoomController],
+  providers: [GameService, GameGateway, JudgeService, QuestionService],
 })
 export class AppModule {}

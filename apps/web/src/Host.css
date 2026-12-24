@@ -1,0 +1,538 @@
+/*
+ * The cue card. Two equal halves meet at the center line, which is where an
+ * open iPhone Duo folds: --gutter keeps text and buttons off the crease.
+ * Reference size, measured in the simulator: Safari gives a landscape page
+ * 951 x 585 points with a 34 point bottom inset (951 x 669 without its bars).
+ */
+.card {
+  --gutter: 22px;
+  --edge-l: max(18px, env(safe-area-inset-left));
+  --edge-r: max(18px, env(safe-area-inset-right));
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--card);
+  color: var(--ink);
+  font-size: 19px;
+  line-height: 1.25;
+  overflow: hidden;
+}
+
+.card-half {
+  min-width: 0;
+  min-height: 0;
+}
+
+.card-header,
+.card-body {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.card-header > :first-child,
+.card-body > :first-child {
+  padding-left: var(--edge-l);
+  padding-right: var(--gutter);
+}
+.card-header > :last-child,
+.card-body > :last-child {
+  padding-left: var(--gutter);
+  padding-right: var(--edge-r);
+}
+
+.card-header {
+  flex: none;
+  background: var(--oxblood);
+  color: #fff;
+  padding-top: env(safe-area-inset-top);
+}
+.card-header .card-half {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  height: 48px;
+  white-space: nowrap;
+}
+.card-header strong {
+  font: 400 19px/1 var(--display);
+}
+.tag {
+  background: var(--marigold);
+  color: var(--ink);
+  font-weight: 700;
+  padding: 2px 10px;
+  border-radius: 4px;
+}
+.tag-alert {
+  background: #fff;
+  color: #b3141f;
+}
+.score {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 10px;
+  border-radius: 4px;
+  background: var(--team);
+}
+.score-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.score b {
+  font: 400 18px/1 var(--display);
+}
+.end {
+  flex: none;
+  margin-left: auto;
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  min-height: 44px;
+}
+
+.card-body {
+  flex: 1;
+  min-height: 0;
+  padding-top: 14px;
+  padding-bottom: max(16px, env(safe-area-inset-bottom));
+}
+.card-body > .card-half {
+  display: flex;
+  flex-direction: column;
+}
+
+/* ---------- left: question and answers ---------- */
+
+.question {
+  font: 750 31px/1.08 var(--text);
+  text-wrap: balance;
+  margin-bottom: 12px;
+}
+.question[data-long='true'] {
+  font-size: 25px;
+}
+.aside {
+  font-size: 23px;
+}
+
+.answers {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+  max-height: 480px;
+}
+.answers li {
+  border-top: 1.5px solid #cdd3e6;
+}
+.answer {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  height: 100%;
+  min-height: 44px;
+  padding: 0 6px;
+  background: none;
+  text-align: left;
+  font-size: 27px;
+  font-weight: 650;
+  line-height: 1;
+}
+.answer-rank {
+  width: 20px;
+  font-size: 20px;
+  color: #69708c;
+}
+.answer-text {
+  flex: 1;
+  min-width: 0;
+}
+.answer-text > span {
+  padding: 3px 10px 4px;
+  margin-left: -10px;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  /* The highlighter: swept across the words from left to right. */
+  background: linear-gradient(100deg, #ffd84a 0%, #ffcf26 100%) no-repeat 0 60% / 0% 82%;
+  border-radius: 6px;
+}
+.answer[aria-pressed='true'] .answer-text > span {
+  background-size: 100% 82%;
+  transition: background-size 0.28s ease-out;
+}
+.answer-points {
+  font: 400 23px/1 var(--display);
+  min-width: 44px;
+  text-align: right;
+}
+/* Already on the TV, so safe to show. */
+.answer[data-revealed='true'] {
+  color: #545b77;
+}
+.hidden-answer {
+  display: inline-block;
+  vertical-align: middle;
+  width: 150px;
+  height: 0.5em;
+  border-radius: 0.25em;
+  background: #cdd3e6;
+}
+.answer[aria-pressed='true'] .hidden-answer {
+  background: var(--ink);
+}
+.peek {
+  flex: none;
+  align-self: stretch;
+  min-height: 48px;
+  margin-top: 8px;
+  border-radius: 10px;
+  background: #eceff7;
+  color: var(--ink);
+  font-weight: 650;
+  touch-action: none;
+  -webkit-touch-callout: none;
+}
+.peek[aria-pressed='true'] {
+  background: var(--ink);
+  color: #fff;
+}
+
+/* ---------- right: who, what, and what next ---------- */
+
+.card-live {
+  justify-content: space-between;
+  gap: 12px;
+}
+.now {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.now h2 {
+  font: 750 29px/1.1 var(--text);
+}
+.now-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.lineup,
+.lobby-players {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.chip {
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 22px;
+  background: #fff;
+  border: 2px solid var(--team);
+  color: var(--ink);
+  font-weight: 650;
+}
+.chip[aria-pressed='true'] {
+  background: var(--team);
+  color: #fff;
+}
+.chip[data-offline='true'] {
+  border-style: dashed;
+  opacity: 0.55;
+}
+
+.strikes {
+  display: flex;
+  gap: 6px;
+}
+.strikes i {
+  width: 30px;
+  height: 30px;
+  --x: #d8dcea;
+  background:
+    linear-gradient(45deg, transparent 41%, var(--x) 41% 59%, transparent 59%),
+    linear-gradient(-45deg, transparent 41%, var(--x) 41% 59%, transparent 59%);
+}
+.strikes i[data-on='true'] {
+  --x: #c81e2b;
+}
+
+.typed {
+  border-left: 5px solid var(--ink);
+  padding-left: 14px;
+}
+.typed-empty {
+  border-color: #cdd3e6;
+  color: #545b77;
+}
+.typed-text {
+  font-size: 44px;
+  font-weight: 800;
+  line-height: 1.02;
+  overflow-wrap: anywhere;
+}
+.typed-text[data-long='true'] {
+  font-size: 30px;
+}
+.typed-verdict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  font-size: 21px;
+}
+.link {
+  flex: none;
+  min-height: 44px;
+  padding: 0;
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  font-size: 18px;
+}
+
+.actions {
+  flex: none;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.action {
+  min-height: 92px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  font-size: 24px;
+  font-weight: 750;
+  line-height: 1.08;
+  overflow-wrap: anywhere;
+}
+.action:active {
+  transform: translateY(2px);
+}
+.action-go {
+  background: var(--marigold);
+}
+.action-strike {
+  background: #c81e2b;
+  color: #fff;
+}
+.action-team {
+  background: var(--team);
+  color: #fff;
+}
+.action-plain {
+  background: #fff;
+  border: 2px solid #aab1ca;
+}
+.action:disabled {
+  background: #eceff7;
+  color: #69708c;
+}
+.hint {
+  color: #545b77;
+}
+
+/* ---------- lobby ---------- */
+
+.lobby-teams {
+  gap: 18px;
+  overflow-y: auto;
+}
+.team-name {
+  width: 100%;
+  border: 0;
+  border-bottom: 4px solid var(--team);
+  border-radius: 0;
+  background: none;
+  padding: 0 0 4px;
+  margin-bottom: 12px;
+  font-size: 29px;
+  font-weight: 750;
+}
+.stepper {
+  display: grid;
+  grid-template-columns: 1fr 48px 62px 48px;
+  align-items: center;
+  font-size: 21px;
+}
+.stepper button {
+  height: 48px;
+  border-radius: 10px;
+  background: #eceff7;
+  font-size: 28px;
+  line-height: 1;
+}
+.stepper button:disabled {
+  opacity: 0.4;
+}
+.stepper output {
+  text-align: center;
+  font: 400 21px/1 var(--display);
+}
+.editor {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.editor .action {
+  min-height: 64px;
+  font-size: 20px;
+}
+
+/* ---------- fast money ---------- */
+
+.fm-list {
+  flex: 1;
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+}
+.fm-list li {
+  border-top: 1.5px solid #cdd3e6;
+}
+.fm-row {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-content: center;
+  column-gap: 12px;
+  width: 100%;
+  height: 100%;
+  padding: 4px 8px;
+  background: none;
+  text-align: left;
+}
+.fm-row[aria-pressed='true'] {
+  background: #ffe9a3;
+}
+.fm-prompt {
+  grid-column: 1 / -1;
+  font-size: 18px;
+  line-height: 1.1;
+}
+.fm-typed {
+  font-size: 25px;
+  font-weight: 750;
+  line-height: 1.1;
+  min-height: 1.1em;
+  overflow-wrap: anywhere;
+}
+.fm-row[data-revealed='true'] {
+  color: #69708c;
+}
+.fm-options .answer {
+  height: 46px;
+  font-size: 22px;
+  border-top: 1.5px solid #cdd3e6;
+}
+.fm-clock {
+  font: 400 104px/1 var(--display);
+}
+.fm-total {
+  font: 400 20px/1 var(--display);
+}
+
+/* ---------- messages ---------- */
+
+.card-message {
+  align-items: center;
+  justify-content: center;
+  font-size: 24px;
+}
+.card-message form {
+  display: grid;
+  gap: 14px;
+  width: min(380px, 88vw);
+}
+.card-message input {
+  height: 64px;
+  border: 2px solid #aab1ca;
+  border-radius: 10px;
+  text-align: center;
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  font: 400 32px/1 var(--display);
+}
+.toast {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  translate: -50% 0;
+  max-width: 90%;
+  padding: 14px 20px;
+  border-radius: 10px;
+  background: var(--ink);
+  color: #fff;
+}
+
+/* Safari's bars leave less height; tighten before anything has to scroll. */
+@media (max-height: 560px) and (min-width: 700px) {
+  .action {
+    min-height: 74px;
+  }
+  .question {
+    font-size: 27px;
+  }
+  .question[data-long='true'] {
+    font-size: 22px;
+  }
+  .answer {
+    font-size: 24px;
+  }
+  .now {
+    gap: 8px;
+  }
+  .fm-clock {
+    font-size: 76px;
+  }
+}
+
+/* Closed phone or portrait: the halves stack and the whole card scrolls. */
+@media (max-width: 699px) {
+  .card {
+    overflow-y: auto;
+  }
+  .card-header,
+  .card-body {
+    grid-template-columns: 1fr;
+  }
+  .card-header .card-half,
+  .card-body .card-half {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .card-body {
+    flex: 1 0 auto;
+    row-gap: 18px;
+  }
+  .answers {
+    grid-auto-rows: 46px;
+  }
+  .answer {
+    font-size: 23px;
+  }
+  /* Who is up and what they typed first, then the answers, then the buttons. */
+  .card-body > .card-live {
+    display: contents;
+  }
+  .card-live .now {
+    order: -1;
+    padding: 0 16px;
+  }
+  .card-live .actions {
+    position: sticky;
+    bottom: 0;
+    padding: 10px 16px max(10px, env(safe-area-inset-bottom));
+    background: var(--card);
+  }
+  .action {
+    min-height: 68px;
+  }
+}

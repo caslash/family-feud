@@ -1,0 +1,383 @@
+/* Sized in --u, 1% of a 16:9 frame, so any TV or window keeps proportions. */
+.tv {
+  --u: min(1vw, 1.7778vh);
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: radial-gradient(ellipse at 50% 42%, #7a1b30 0%, var(--oxblood) 48%, var(--oxblood-deep) 100%);
+  font-size: calc(2 * var(--u));
+  line-height: 1.15;
+  cursor: default;
+}
+.tv-message {
+  font-size: calc(3 * var(--u));
+}
+.tv-title {
+  font: 400 calc(6 * var(--u)) / 1 var(--display);
+  color: var(--marigold);
+  text-align: center;
+}
+.tv-lead {
+  font-size: calc(3.2 * var(--u));
+  font-weight: 700;
+}
+.tv-hint {
+  margin-top: calc(1 * var(--u));
+  opacity: 0.8;
+}
+.tv-center {
+  display: grid;
+  justify-items: center;
+  gap: calc(2.4 * var(--u));
+  text-align: center;
+  max-width: 90vw;
+}
+.tv-center .tv-title {
+  font-size: calc(9 * var(--u));
+}
+.tv-notices {
+  position: absolute;
+  right: calc(1.4 * var(--u));
+  bottom: calc(1.2 * var(--u));
+  display: flex;
+  gap: calc(1.5 * var(--u));
+  font-size: calc(1.5 * var(--u));
+  opacity: 0.85;
+}
+
+/* ---------- lobby ---------- */
+
+.tv-lobby {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  gap: calc(4 * var(--u));
+  width: calc(94 * var(--u));
+  height: calc(50 * var(--u));
+}
+.tv-join {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+}
+.qr {
+  margin: calc(2 * var(--u)) 0 calc(1.2 * var(--u));
+  background: #fff;
+  border-radius: calc(1 * var(--u));
+  overflow: hidden;
+}
+.qr svg {
+  display: block;
+  width: calc(21 * var(--u));
+  height: calc(21 * var(--u));
+}
+.room-code {
+  font: 400 calc(5 * var(--u)) / 1.2 var(--display);
+  letter-spacing: 0.12em;
+  margin-right: -0.12em;
+}
+.team-column {
+  border-top: calc(0.9 * var(--u)) solid var(--team);
+  background: var(--oxblood-deep);
+  padding: calc(1.6 * var(--u)) calc(2 * var(--u));
+  overflow: hidden;
+}
+.team-column h2 {
+  font: 400 calc(3 * var(--u)) / 1.1 var(--display);
+  margin-bottom: calc(1.4 * var(--u));
+}
+.team-column li {
+  font-size: calc(2.9 * var(--u));
+  font-weight: 650;
+  line-height: 1.35;
+}
+.team-column li[data-offline='true'] {
+  opacity: 0.45;
+}
+
+/* ---------- a round ---------- */
+
+.tv-round {
+  display: grid;
+  grid-template-columns: calc(21 * var(--u)) 1fr calc(21 * var(--u));
+  grid-template-rows: calc(9.5 * var(--u)) calc(9 * var(--u)) 1fr calc(6 * var(--u));
+  gap: calc(1 * var(--u)) calc(2 * var(--u));
+  width: calc(92 * var(--u));
+  height: calc(52 * var(--u));
+}
+.score-box {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  background: var(--team);
+  border-radius: calc(0.8 * var(--u));
+  opacity: 0.75;
+  transition: opacity 0.3s;
+}
+.score-box[data-lit='true'] {
+  opacity: 1;
+  box-shadow: 0 0 0 calc(0.45 * var(--u)) #fff;
+}
+.score-box h2 {
+  font-size: calc(2.1 * var(--u));
+  font-weight: 700;
+  max-width: 95%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.score-box p {
+  font: 400 calc(4.8 * var(--u)) / 1 var(--display);
+}
+.bank {
+  justify-self: center;
+  align-self: center;
+  min-width: calc(17 * var(--u));
+  text-align: center;
+  background: #fff;
+  color: var(--oxblood);
+  border-radius: calc(6 * var(--u));
+  font: 400 calc(6 * var(--u)) / 1.4 var(--display);
+}
+.tv-question {
+  grid-column: 1 / -1;
+  align-self: center;
+  text-align: center;
+  text-wrap: balance;
+  font-size: calc(4 * var(--u));
+  font-weight: 750;
+  line-height: 1.08;
+}
+.tv-question[data-long='true'] {
+  font-size: calc(3.2 * var(--u));
+}
+
+/* The answer board, ringed with bulbs. */
+.slots {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-auto-flow: column;
+  grid-template-columns: 1fr 1fr;
+  gap: calc(0.7 * var(--u));
+  padding: calc(1.5 * var(--u));
+  border-radius: calc(1.4 * var(--u));
+  background:
+    linear-gradient(var(--oxblood-deep), var(--oxblood-deep)) content-box,
+    radial-gradient(circle, #ffe9ad 0 24%, var(--marigold) 26% 38%, transparent 42%) 0 0 /
+      calc(1.5 * var(--u)) calc(1.5 * var(--u)) round,
+    #220509;
+}
+.slot {
+  perspective: calc(80 * var(--u));
+  min-height: 0;
+}
+.slot-flap {
+  position: relative;
+  height: 100%;
+  transform-style: preserve-3d;
+  transition: transform 0.55s cubic-bezier(0.3, 0.1, 0.2, 1.25);
+}
+.slot[data-open='true'] .slot-flap {
+  transform: rotateX(-180deg);
+}
+.slot-front,
+.slot-back {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  border-radius: calc(0.5 * var(--u));
+}
+.slot-front {
+  justify-content: center;
+  background: var(--marigold);
+}
+.slot-front span {
+  display: grid;
+  place-items: center;
+  width: 1.5em;
+  height: 1.5em;
+  border-radius: 50%;
+  background: var(--oxblood);
+  font: 400 calc(3.1 * var(--u)) / 1 var(--display);
+}
+.slot-back {
+  transform: rotateX(180deg);
+  background: #fff;
+  color: var(--ink);
+}
+.slot-text {
+  flex: 1;
+  min-width: 0;
+  padding: 0 calc(1.4 * var(--u));
+  font-size: calc(3.7 * var(--u));
+  font-weight: 800;
+  line-height: 1;
+}
+.slot-text[data-long='true'] {
+  font-size: calc(2.6 * var(--u));
+}
+.slot-back b {
+  align-self: stretch;
+  display: grid;
+  place-items: center;
+  min-width: calc(7.5 * var(--u));
+  background: var(--marigold);
+  border-radius: 0 calc(0.5 * var(--u)) calc(0.5 * var(--u)) 0;
+  font: 400 calc(3.6 * var(--u)) / 1 var(--display);
+}
+
+.caption {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(1.4 * var(--u));
+  font-size: calc(3.2 * var(--u));
+  font-weight: 650;
+}
+.said {
+  padding: 0 calc(1.2 * var(--u));
+  background: #fff;
+  color: var(--ink);
+  border-radius: calc(0.5 * var(--u));
+  font-size: calc(3.8 * var(--u));
+  font-weight: 800;
+}
+.caption-strikes {
+  display: flex;
+  gap: calc(0.5 * var(--u));
+}
+
+/* ---------- strikes ---------- */
+
+.big-x {
+  --x: #e5202e;
+  display: block;
+  background:
+    linear-gradient(45deg, transparent 40%, var(--x) 40% 60%, transparent 60%),
+    linear-gradient(-45deg, transparent 40%, var(--x) 40% 60%, transparent 60%);
+}
+.caption-strikes .big-x {
+  width: calc(3.4 * var(--u));
+  height: calc(3.4 * var(--u));
+  --x: rgb(255 255 255 / 0.16);
+}
+.caption-strikes .big-x[data-on='true'] {
+  --x: #ff3b48;
+}
+.big-strikes {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(3 * var(--u));
+  background: rgb(34 5 9 / 0.62);
+}
+.big-strikes .big-x {
+  width: calc(26 * var(--u));
+  height: calc(26 * var(--u));
+  background-color: #fff;
+  border: calc(1.2 * var(--u)) solid #e5202e;
+  animation: slam 0.22s cubic-bezier(0.2, 0.8, 0.3, 1.2) both;
+}
+@keyframes slam {
+  from {
+    transform: scale(2.2);
+    opacity: 0;
+  }
+}
+
+/* ---------- fast money ---------- */
+
+.tv-fm {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: calc(1.2 * var(--u));
+  width: calc(90 * var(--u));
+  height: calc(52 * var(--u));
+}
+.tv-fm header {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: calc(2 * var(--u));
+  text-align: center;
+}
+.tv-fm h2 {
+  font: 400 calc(3 * var(--u)) / 1.2 var(--display);
+  opacity: 0.55;
+}
+.tv-fm h2[data-up='true'] {
+  opacity: 1;
+  color: var(--marigold);
+}
+.tv-fm ol {
+  display: grid;
+  grid-auto-rows: 1fr;
+}
+.tv-fm li {
+  display: grid;
+  grid-template: 1fr calc(2.6 * var(--u)) / 1fr 1fr;
+  gap: calc(0.3 * var(--u)) calc(2 * var(--u));
+}
+.tv-fm li p {
+  grid-column: 1 / -1;
+  text-align: center;
+  font-size: calc(1.8 * var(--u));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fm-cell {
+  display: flex;
+  align-items: center;
+  background: var(--oxblood-deep);
+  border-radius: calc(0.5 * var(--u));
+  overflow: hidden;
+}
+.fm-cell b {
+  align-self: stretch;
+  display: grid;
+  place-items: center;
+  width: calc(8 * var(--u));
+  background: #1d0409;
+  font: 400 calc(3 * var(--u)) / 1 var(--display);
+}
+.fm-cell[data-open='true'] {
+  background: #fff;
+  color: var(--ink);
+}
+.fm-cell[data-open='true'] .slot-text {
+  animation: wipe 0.4s ease-out both;
+}
+/* The points land a beat after the answer, in time with the bell. */
+.fm-cell[data-open='true'] b {
+  background: var(--marigold);
+  animation: appear 0.15s 0.7s both;
+}
+@keyframes wipe {
+  from {
+    clip-path: inset(0 100% 0 0);
+  }
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+.tv-fm footer {
+  text-align: center;
+}
+.tv-clock,
+.tv-total {
+  font: 400 calc(6 * var(--u)) / 1 var(--display);
+}
+.tv-clock {
+  color: var(--marigold);
+}
