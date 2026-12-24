@@ -11,7 +11,9 @@
     "dev": "turbo run dev",
     "lint": "turbo run lint",
     "test": "turbo run test",
-    "typecheck": "turbo run typecheck"
+    "typecheck": "turbo run typecheck",
+    "game": "turbo run build && caffeinate -dims node apps/api/dist/main.js",
+    "eval:judge": "npm run eval:judge -w @family-feud/api --"
   },
   "devDependencies": {
     "turbo": "^2.5.0",

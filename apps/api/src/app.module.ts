@@ -1,22 +1,12 @@
 import { Module } from '@nestjs/common';
-import { ConfigModule } from '@nestjs/config';
-import { TypeOrmModule } from '@nestjs/typeorm';
-import { AppController } from './app.controller';
-import { AppService } from './app.service';
-import { buildDataSourceOptions } from './database/typeorm.config';
-import { GameModule } from './game/game.module';
-import { QuestionModule } from './question/question.module';
+import { GameGateway } from './game/game.gateway';
+import { GameService } from './game/game.service';
+import { RoomController } from './game/room.controller';
+import { JudgeService } from './judge/judge.service';
+import { QuestionService } from './question/question.service';
 
 @Module({
-  imports: [
-    ConfigModule.forRoot({ isGlobal: true }),
-    TypeOrmModule.forRootAsync({
-      useFactory: () => buildDataSourceOptions(),
-    }),
-    GameModule,
-    QuestionModule,
-  ],
-  controllers: [AppController],
-  providers: [AppService],
+  controllers: [RoomController],
+  providers: [GameService, GameGateway, JudgeService, QuestionService],
 })
 export class AppModule {}

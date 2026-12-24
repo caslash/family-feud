@@ -1,25 +1,21 @@
 import { setup } from 'xstate';
-import { actions as assignActions } from './game.actions';
+import { actions } from './game.actions';
 import { initialGameContext, type GameContext } from './game.context';
 import type { GameEvent } from './game.events';
 import { guards } from './game.guards';
-import { notifyActions } from './game.notifies';
 import { socketActor, type SocketActorInput } from './game.socket.actor';
 
-/**
- * Creates a fresh Family Feud game machine for a single room. Returns the
- * machine definition, not a started actor — the caller (a future
- * `RoomService`, or a test) is responsible for `createActor(...).start()`.
- */
+/** Builds the machine for one room. The caller creates and starts the actor. */
 export function createGameMachine(input: SocketActorInput) {
   return setup({
-    types: {
-      context: {} as GameContext,
-      events: {} as GameEvent,
-    },
-    actions: { ...assignActions, ...notifyActions },
+    types: { context: {} as GameContext, events: {} as GameEvent },
+    actions,
     guards,
     actors: { socketActor },
+    delays: {
+      fmClock: ({ context }) =>
+        context.settings.fmSeconds[context.fastMoney?.turn ?? 0] * 1000,
+    },
   }).createMachine({
     id: 'game',
     initial: 'lobby',
@@ -27,27 +23,26 @@ export function createGameMachine(input: SocketActorInput) {
 
     invoke: { id: 'socket', src: 'socketActor', input },
 
-    // Presence and host-disconnect teardown apply in every state.
     on: {
-      CLIENT_CONNECTED: { actions: ['setPresence', 'notifyPresenceChanged'] },
-      CLIENT_DISCONNECTED: [
-        { guard: 'isHostRole', target: '#game.closed' },
-        { actions: ['clearPresence', 'notifyPresenceChanged'] },
-      ],
+      DISPLAY_PRESENCE: { actions: 'setDisplayPresence' },
+      PLAYER_PRESENCE: { actions: 'setPlayerPresence' },
+      JOIN: { guard: 'isNewPlayer', actions: 'joinPlayer' },
+      JUDGE_RESULT: { actions: 'applyJudgeResult' },
+      HOST_SET_TEAM_NAME: { actions: 'setTeamName' },
+      HOST_MOVE_PLAYER: { actions: 'movePlayer' },
+      HOST_REMOVE_PLAYER: { actions: 'removePlayer' },
+      HOST_END_GAME: '.closed',
     },
 
     states: {
       lobby: {
         on: {
-          HOST_SET_TEAM_NAME: {
-            actions: ['setTeamName', 'notifyTeamNameSet'],
-          },
-          HOST_SET_TARGET_SCORE: {
-            actions: ['setTargetScore', 'notifyTargetScoreSet'],
-          },
+          // Before the game starts players may rename or switch teams.
+          JOIN: { actions: 'joinPlayer' },
+          HOST_SET_SETTINGS: { actions: 'setSettings' },
           HOST_START_GAME: {
             guard: 'canStartGame',
-            actions: ['loadQuestion', 'notifyRoundStarted'],
+            actions: 'startGame',
             target: 'roundActive',
           },
         },
@@ -55,108 +50,134 @@ export function createGameMachine(input: SocketActorInput) {
 
       roundActive: {
         initial: 'faceoff',
+        on: {
+          HOST_SET_ACTIVE_PLAYER: { actions: 'setActivePlayer' },
+          HOST_CLEAR_SUBMISSION: { actions: 'clearSubmission' },
+        },
         states: {
           faceoff: {
             initial: 'ready',
             states: {
               ready: {
-                on: { HOST_OPEN_BUZZER: 'buzzerOpen' },
+                on: {
+                  HOST_SKIP_QUESTION: { actions: 'swapQuestion' },
+                  HOST_OPEN_BUZZER: 'buzzerOpen',
+                },
               },
               buzzerOpen: {
-                entry: 'notifyBuzzerOpened',
+                entry: 'cueBuzzerOpen',
                 on: {
                   BUZZ: {
-                    actions: ['setAnsweringTeam', 'notifyBuzzed'],
+                    guard: 'isUpNext',
+                    actions: ['setAnsweringTeam', 'cueBuzz'],
                     target: 'firstAnswer',
                   },
                   HOST_AWARD_BUZZ: {
-                    actions: ['awardBuzz', 'notifyBuzzed'],
+                    actions: ['setAnsweringTeam', 'cueBuzz'],
                     target: 'firstAnswer',
                   },
                 },
               },
               firstAnswer: {
                 on: {
-                  HOST_MARK_CORRECT: [
+                  SUBMIT_ANSWER: {
+                    guard: 'canSubmit',
+                    actions: 'submitAnswer',
+                  },
+                  HOST_REVEAL_ANSWER: [
                     {
                       guard: 'isTopAnswer',
                       actions: [
                         'revealSlotAndBank',
-                        'notifyAnswerRevealed',
                         'recordFaceoffAnswer',
                         'takeControl',
+                        'advanceTurn',
+                        'cueReveal',
                       ],
                       target: 'controlDecision',
                     },
                     {
+                      guard: 'isUnrevealedSlot',
                       actions: [
                         'revealSlotAndBank',
-                        'notifyAnswerRevealed',
                         'recordFaceoffAnswer',
+                        'advanceTurn',
                         'flipAnsweringTeam',
+                        'cueReveal',
                       ],
                       target: 'secondAnswer',
                     },
                   ],
-                  HOST_MARK_WRONG: {
-                    actions: ['notifyAnswerWrong', 'flipAnsweringTeam'],
+                  HOST_STRIKE: {
+                    actions: ['advanceTurn', 'flipAnsweringTeam', 'cueMiss'],
                     target: 'secondAnswer',
                   },
                 },
               },
               secondAnswer: {
                 on: {
-                  HOST_MARK_CORRECT: [
+                  SUBMIT_ANSWER: {
+                    guard: 'canSubmit',
+                    actions: 'submitAnswer',
+                  },
+                  HOST_REVEAL_ANSWER: [
                     {
                       guard: 'secondBeatsFirst',
                       actions: [
                         'revealSlotAndBank',
-                        'notifyAnswerRevealed',
-                        'recordFaceoffAnswer',
                         'takeControl',
+                        'advanceTurn',
+                        'cueReveal',
                       ],
                       target: 'controlDecision',
                     },
                     {
+                      guard: 'isUnrevealedSlot',
                       actions: [
                         'revealSlotAndBank',
-                        'notifyAnswerRevealed',
-                        'recordFaceoffAnswer',
                         'giveControlToOther',
+                        'advanceTurn',
+                        'cueReveal',
                       ],
                       target: 'controlDecision',
                     },
                   ],
-                  HOST_MARK_WRONG: [
+                  HOST_STRIKE: [
                     {
                       guard: 'firstTeamHasAnswer',
-                      actions: ['notifyAnswerWrong', 'giveControlToOther'],
+                      actions: ['giveControlToOther', 'advanceTurn', 'cueMiss'],
                       target: 'controlDecision',
                     },
                     {
-                      actions: ['notifyAnswerWrong', 'flipAnsweringTeam'],
+                      actions: ['advanceTurn', 'flipAnsweringTeam', 'cueMiss'],
                       target: 'bounceBack',
                     },
                   ],
                 },
               },
+              // Both missed: alternate teams until somebody is on the board.
               bounceBack: {
                 on: {
-                  HOST_MARK_CORRECT: {
+                  SUBMIT_ANSWER: {
+                    guard: 'canSubmit',
+                    actions: 'submitAnswer',
+                  },
+                  HOST_REVEAL_ANSWER: {
+                    guard: 'isUnrevealedSlot',
                     actions: [
                       'revealSlotAndBank',
-                      'notifyAnswerRevealed',
                       'takeControl',
+                      'advanceTurn',
+                      'cueReveal',
                     ],
                     target: 'controlDecision',
                   },
-                  HOST_MARK_WRONG: {
-                    actions: ['notifyAnswerWrong', 'flipAnsweringTeam'],
+                  HOST_STRIKE: {
+                    actions: ['advanceTurn', 'flipAnsweringTeam', 'cueMiss'],
                   },
                 },
               },
               controlDecision: {
-                entry: 'notifyControlDecision',
                 on: {
                   PLAY: {
                     guard: 'isDecidingTeam',
@@ -167,7 +188,7 @@ export function createGameMachine(input: SocketActorInput) {
                     actions: 'flipControl',
                     target: '#game.roundActive.play',
                   },
-                  HOST_PLAY: { target: '#game.roundActive.play' },
+                  HOST_PLAY: '#game.roundActive.play',
                   HOST_PASS: {
                     actions: 'flipControl',
                     target: '#game.roundActive.play',
@@ -179,16 +200,21 @@ export function createGameMachine(input: SocketActorInput) {
 
           play: {
             initial: 'awaitingGuess',
-            entry: ['resetStrikes', 'notifyPlayBegan'],
+            entry: 'beginPlay',
             states: {
               awaitingGuess: {
                 on: {
+                  SUBMIT_ANSWER: {
+                    guard: 'canSubmit',
+                    actions: 'submitAnswer',
+                  },
                   HOST_REVEAL_ANSWER: {
-                    actions: ['revealSlotAndBank', 'notifyAnswerRevealed'],
+                    guard: 'isUnrevealedSlot',
+                    actions: ['revealSlotAndBank', 'advanceTurn', 'cueReveal'],
                     target: 'checkingProgress',
                   },
                   HOST_STRIKE: {
-                    actions: ['incrementStrike', 'notifyStrike'],
+                    actions: ['incrementStrike', 'advanceTurn', 'cueStrike'],
                     target: 'checkingProgress',
                   },
                 },
@@ -206,17 +232,21 @@ export function createGameMachine(input: SocketActorInput) {
               },
               steal: {
                 initial: 'awaitingStealGuess',
-                entry: 'notifyStealStarted',
+                entry: ['beginSteal', 'cueSteal'],
                 states: {
                   awaitingStealGuess: {
                     on: {
+                      SUBMIT_ANSWER: {
+                        guard: 'canSubmit',
+                        actions: 'submitAnswer',
+                      },
                       HOST_REVEAL_ANSWER: {
                         guard: 'isUnrevealedSlot',
-                        actions: ['stageStealReveal', 'notifyAnswerRevealed'],
+                        actions: ['stageStealReveal', 'cueReveal'],
                         target: 'confirmingSteal',
                       },
                       HOST_STRIKE: {
-                        actions: 'commitBankToController',
+                        actions: ['cueMiss', 'commitBankToController'],
                         target: '#game.roundEnd',
                       },
                     },
@@ -224,11 +254,11 @@ export function createGameMachine(input: SocketActorInput) {
                   confirmingSteal: {
                     on: {
                       HOST_CONFIRM_STEAL: {
-                        actions: ['commitSteal', 'notifyStealSucceeded'],
+                        actions: 'commitSteal',
                         target: '#game.roundEnd',
                       },
                       HOST_CANCEL_STEAL: {
-                        actions: ['cancelStealReveal', 'notifyStealCancelled'],
+                        actions: 'cancelStealReveal',
                         target: 'awaitingStealGuess',
                       },
                     },
@@ -242,14 +272,14 @@ export function createGameMachine(input: SocketActorInput) {
 
       roundEnd: {
         initial: 'revealingBoard',
-        entry: 'notifyRoundEnded',
+        entry: 'cueRoundWin',
         states: {
           revealingBoard: {
             always: { guard: 'isBoardComplete', target: 'checkWin' },
             on: {
               HOST_REVEAL_ANSWER: {
                 guard: 'isUnrevealedSlot',
-                actions: ['revealSlotOnly', 'notifyAnswerRevealed'],
+                actions: ['revealSlotOnly', 'cueReveal'],
               },
             },
           },
@@ -257,7 +287,7 @@ export function createGameMachine(input: SocketActorInput) {
             always: [
               {
                 guard: 'targetReached',
-                actions: ['setWinner', 'notifyFastMoneyReached'],
+                actions: 'setWinner',
                 target: '#game.fastMoney',
               },
               { target: 'awaitingNextRound' },
@@ -266,7 +296,7 @@ export function createGameMachine(input: SocketActorInput) {
           awaitingNextRound: {
             on: {
               HOST_NEXT_ROUND: {
-                actions: ['startNextRound', 'notifyRoundStarted'],
+                actions: 'startNextRound',
                 target: '#game.roundActive',
               },
             },
@@ -274,68 +304,65 @@ export function createGameMachine(input: SocketActorInput) {
         },
       },
 
-      // Note the intentional asymmetry below: player1 has its own `reveal`
-      // substate so player 1's answers are shown to the room before player 2
-      // takes their turn, whereas player2.entry goes straight to `tally` —
-      // player 2's board is revealed as part of the tally/gameOver flow.
+      // Runs twice, once per player; `fastMoney.turn` says who is up.
       fastMoney: {
         initial: 'setup',
+        on: { HOST_SKIP_FAST_MONEY: '#game.gameOver' },
         states: {
           setup: {
             on: {
               HOST_START_FAST_MONEY: {
-                actions: ['startFastMoney', 'notifyFastMoneyStarted'],
-                target: 'player1',
+                guard: 'areWinningPlayers',
+                actions: 'startFastMoney',
+                target: 'ready',
               },
             },
           },
-          player1: {
-            initial: 'answering',
-            states: {
-              answering: {
-                entry: 'notifyFm1AnsweringStarted',
-                after: { 15000: 'entry' },
-                on: { HOST_FM_END_ANSWERING: 'entry' },
+          ready: { on: { HOST_FM_START_CLOCK: 'answering' } },
+          answering: {
+            entry: 'startClock',
+            exit: 'stopClock',
+            always: { guard: 'allFmAnswered', target: 'review' },
+            after: { fmClock: { target: 'review', actions: 'cueTimeUp' } },
+            on: {
+              SUBMIT_FM_ANSWER: [
+                { guard: 'isFmRepeat', actions: 'cueFmDuplicate' },
+                { guard: 'isOpenFmQuestion', actions: 'submitFmAnswer' },
+              ],
+              HOST_FM_END_ANSWERING: 'review',
+            },
+          },
+          review: {
+            on: {
+              HOST_FM_SET_SLOT: {
+                guard: 'canEditFmEntry',
+                actions: 'setFmSlot',
               },
-              entry: {
-                on: {
-                  HOST_FM_SUBMIT_ANSWERS: {
-                    actions: ['submitPlayer1', 'notifyFmPlayer1Submitted'],
-                    target: 'reveal',
-                  },
+              HOST_FM_REVEAL: {
+                guard: 'canEditFmEntry',
+                actions: ['revealFmEntry', 'cueFmReveal'],
+              },
+              HOST_FM_CONTINUE: [
+                {
+                  guard: 'isFmFinished',
+                  actions: 'settleFastMoney',
+                  target: '#game.gameOver',
                 },
-              },
-              reveal: {
-                on: { HOST_FM_CONTINUE: '#game.fastMoney.player2' },
-              },
-            },
-          },
-          player2: {
-            initial: 'answering',
-            states: {
-              answering: {
-                entry: 'notifyFm2AnsweringStarted',
-                after: { 20000: 'entry' },
-                on: { HOST_FM_END_ANSWERING: 'entry' },
-              },
-              entry: {
-                on: {
-                  HOST_FM_SUBMIT_ANSWERS: {
-                    actions: ['submitPlayer2', 'notifyFmPlayer2Submitted'],
-                    target: '#game.fastMoney.tally',
-                  },
+                {
+                  guard: 'allFmRevealed',
+                  actions: 'nextFmPlayer',
+                  target: 'ready',
                 },
-              },
+              ],
             },
-          },
-          tally: {
-            entry: ['tallyFastMoney', 'notifyFmResult'],
-            always: '#game.gameOver',
           },
         },
       },
 
-      gameOver: { entry: 'notifyGameOver' },
+      gameOver: {
+        entry: 'cueWin',
+        on: { HOST_PLAY_AGAIN: { actions: 'playAgain', target: 'lobby' } },
+      },
 
       closed: { type: 'final' },
     },

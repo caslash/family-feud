@@ -1,59 +1,124 @@
-import { assertEvent, assign } from 'xstate';
-import type { GameContext } from './game.context';
+import type { Cue, Question, TeamId } from '@family-feud/types';
+import { type ActorRefFrom, assertEvent, assign, sendTo } from 'xstate';
+import { type FmEntry, freshGame, type GameContext } from './game.context';
 import type { GameEvent } from './game.events';
-import type { Question, TeamId } from './game.types';
+import {
+  FM_QUESTION_COUNT,
+  fmPoints,
+  otherTeam,
+  roundMultiplier,
+  seekConnected,
+} from './game.rules';
+import type { socketActor } from './game.socket.actor';
 
 const gameAssign = assign<GameContext, GameEvent, undefined, GameEvent, never>;
 
-const otherTeam = (teamId: TeamId): TeamId =>
-  teamId === 'home' ? 'away' : 'home';
+// The 5th generic is the raising machine's event union, not the sent event.
+const sendCue = (cue: (context: GameContext, event: GameEvent) => Cue) =>
+  sendTo<
+    GameContext,
+    GameEvent,
+    undefined,
+    ActorRefFrom<typeof socketActor>,
+    GameEvent
+  >('socket', ({ context, event }) => ({
+    type: 'CUE',
+    ...cue(context, event),
+  }));
 
-const roundMultiplier = (roundNumber: number): number =>
-  roundNumber <= 2 ? 1 : roundNumber === 3 ? 2 : 3;
+/* ---------- people ---------- */
 
-// A question always enters the machine with every answer unrevealed,
-// regardless of what the caller supplied.
-const normalizeQuestion = (question: Question): Question => ({
-  prompt: question.prompt,
-  answers: question.answers.map((answer) => ({ ...answer, revealed: false })),
+const setDisplayPresence = gameAssign(({ event }) => {
+  assertEvent(event, 'DISPLAY_PRESENCE');
+  return event.role === 'host'
+    ? { hostConnected: event.connected }
+    : { boardConnected: event.connected };
 });
 
-const setPresence = gameAssign(({ context, event }) => {
-  assertEvent(event, 'CLIENT_CONNECTED');
-  if (event.role === 'host') {
-    return { presence: { ...context.presence, host: true } };
-  }
-  if (event.role === 'board') {
-    return { presence: { ...context.presence, board: true } };
-  }
-  if (event.teamId) {
-    return {
-      presence: {
-        ...context.presence,
-        players: { ...context.presence.players, [event.teamId]: true },
-      },
-    };
-  }
-  return {};
+const setPlayerPresence = gameAssign(({ context, event }) => {
+  assertEvent(event, 'PLAYER_PRESENCE');
+  const player = context.players[event.playerId];
+  if (!player) return {};
+  return {
+    players: {
+      ...context.players,
+      [player.id]: { ...player, connected: event.connected },
+    },
+  };
 });
 
-const clearPresence = gameAssign(({ context, event }) => {
-  assertEvent(event, 'CLIENT_DISCONNECTED');
-  if (event.role === 'host') {
-    return { presence: { ...context.presence, host: false } };
+/** Moves someone in the lineups while keeping whoever is up next up next. */
+function placePlayer(
+  context: GameContext,
+  playerId: string,
+  destination: { teamId: TeamId; index: number } | null,
+): Pick<GameContext, 'lineup' | 'turn'> {
+  const lineup = { ...context.lineup };
+  const turn = { ...context.turn };
+  for (const team of ['home', 'away'] as const) {
+    const current = lineup[team][turn[team]];
+    const ids = lineup[team].filter((id) => id !== playerId);
+    if (destination?.teamId === team) {
+      ids.splice(destination.index, 0, playerId);
+    }
+    const keep = ids.indexOf(current);
+    lineup[team] = ids;
+    turn[team] = keep >= 0 ? keep : ids.length ? turn[team] % ids.length : 0;
   }
-  if (event.role === 'board') {
-    return { presence: { ...context.presence, board: false } };
-  }
-  if (event.teamId) {
-    return {
-      presence: {
-        ...context.presence,
-        players: { ...context.presence.players, [event.teamId]: false },
-      },
-    };
-  }
-  return {};
+  return { lineup, turn };
+}
+
+const joinPlayer = gameAssign(({ context, event }) => {
+  assertEvent(event, 'JOIN');
+  const { playerId: id, name, teamId } = event;
+  const existing = context.players[id];
+  const players = {
+    ...context.players,
+    [id]: { id, name, teamId, connected: true },
+  };
+  if (existing?.teamId === teamId) return { players };
+  const index = context.lineup[teamId].length;
+  return { players, ...placePlayer(context, id, { teamId, index }) };
+});
+
+const movePlayer = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_MOVE_PLAYER');
+  const player = context.players[event.playerId];
+  if (!player) return {};
+  return {
+    players: {
+      ...context.players,
+      [player.id]: { ...player, teamId: event.teamId },
+    },
+    ...placePlayer(context, player.id, event),
+    ...(context.submission?.playerId === player.id && { submission: null }),
+  };
+});
+
+const removePlayer = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_REMOVE_PLAYER');
+  const players = { ...context.players };
+  delete players[event.playerId];
+  return {
+    players,
+    ...placePlayer(context, event.playerId, null),
+    ...(context.submission?.playerId === event.playerId && {
+      submission: null,
+    }),
+  };
+});
+
+const setActivePlayer = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_SET_ACTIVE_PLAYER');
+  const team = context.players[event.playerId]?.teamId;
+  if (!team) return {};
+  return {
+    turn: {
+      ...context.turn,
+      [team]: context.lineup[team].indexOf(event.playerId),
+    },
+    ...(team === context.answeringTeam && { submission: null }),
+  };
 });
 
 const setTeamName = gameAssign(({ context, event }) => {
@@ -66,262 +131,438 @@ const setTeamName = gameAssign(({ context, event }) => {
   };
 });
 
-const setTargetScore = gameAssign(({ event }) => {
-  assertEvent(event, 'HOST_SET_TARGET_SCORE');
-  return { targetScore: event.targetScore };
+const setSettings = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_SET_SETTINGS');
+  return { settings: { ...context.settings, ...event.settings } };
 });
 
-const loadQuestion = gameAssign(({ event }) => {
+/* ---------- rounds ---------- */
+
+const hidden = (question: Question): Question => ({
+  prompt: question.prompt,
+  answers: question.answers.map((a) => ({ ...a, revealed: false })),
+});
+
+const roundReset = (
+  context: GameContext,
+  roundNumber: number,
+  question: Question,
+) => ({
+  currentQuestion: hidden(question),
+  roundNumber,
+  // A new pair faces off each round.
+  turn: {
+    home: seekConnected(context, 'home', roundNumber - 1),
+    away: seekConnected(context, 'away', roundNumber - 1),
+  },
+  answeringTeam: null,
+  controllingTeam: null,
+  strikes: 0,
+  boardBank: 0,
+  faceoffPoints: { home: null, away: null },
+  pendingStealSlot: null,
+  submission: null,
+  lastAward: null,
+});
+
+const startGame = gameAssign(({ context, event }) => {
   assertEvent(event, 'HOST_START_GAME');
-  return { currentQuestion: normalizeQuestion(event.question) };
+  return roundReset(context, 1, event.question);
 });
 
-const setAnsweringTeam = gameAssign(({ event }) => {
-  assertEvent(event, 'BUZZ');
-  return { answeringTeam: event.teamId };
+const swapQuestion = gameAssign(({ event }) => {
+  assertEvent(event, 'HOST_SKIP_QUESTION');
+  return { currentQuestion: hidden(event.question) };
 });
 
-const flipAnsweringTeam = gameAssign(({ context }) => {
+const startNextRound = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_NEXT_ROUND');
+  return roundReset(context, context.roundNumber + 1, event.question);
+});
+
+const playAgain = gameAssign(({ context }) => ({
+  ...freshGame(),
+  teams: {
+    home: { ...context.teams.home, score: 0 },
+    away: { ...context.teams.away, score: 0 },
+  },
+}));
+
+/* ---------- answering ---------- */
+
+const setAnsweringTeam = gameAssign(({ context, event }) => {
+  assertEvent(event, ['BUZZ', 'HOST_AWARD_BUZZ']);
   return {
-    answeringTeam: context.answeringTeam
-      ? otherTeam(context.answeringTeam)
-      : null,
+    answeringTeam:
+      event.type === 'BUZZ'
+        ? context.players[event.playerId].teamId
+        : event.teamId,
   };
 });
 
-// Used for both the face-off correct answer and in-play reveals — both
-// events carry a `slotIndex` into currentQuestion.answers.
+const submitAnswer = gameAssign(({ context, event }) => {
+  assertEvent(event, 'SUBMIT_ANSWER');
+  return {
+    submission: {
+      id: context.nextSubmissionId,
+      playerId: event.playerId,
+      text: event.text,
+      status: 'judging' as const,
+      suggestion: null,
+    },
+    nextSubmissionId: context.nextSubmissionId + 1,
+  };
+});
+
+const clearSubmission = gameAssign(() => ({ submission: null }));
+
+/** Ids are unique per room, so a result for a cleared answer matches nothing. */
+const applyJudgeResult = gameAssign(({ context, event }) => {
+  assertEvent(event, 'JUDGE_RESULT');
+  const { submissionId, suggestion } = event;
+  if (context.submission?.id === submissionId) {
+    return {
+      submission: {
+        ...context.submission,
+        status: 'judged' as const,
+        suggestion,
+      },
+    };
+  }
+  const fm = context.fastMoney;
+  if (!fm) return {};
+  const update = (entry: FmEntry): FmEntry =>
+    entry.id !== submissionId || entry.revealed
+      ? entry
+      : {
+          ...entry,
+          status: 'judged',
+          suggestion,
+          slot: entry.overridden ? entry.slot : suggestion.slot,
+        };
+  return {
+    fastMoney: {
+      ...fm,
+      entries: [fm.entries[0].map(update), fm.entries[1].map(update)] as [
+        FmEntry[],
+        FmEntry[],
+      ],
+    },
+  };
+});
+
+/** The answering player is done; their next teammate is up. */
+const advanceTurn = gameAssign(({ context }) => {
+  const team = context.answeringTeam;
+  if (!team) return { submission: null };
+  return {
+    submission: null,
+    turn: {
+      ...context.turn,
+      [team]: seekConnected(context, team, context.turn[team] + 1),
+    },
+  };
+});
+
+const flipAnsweringTeam = gameAssign(({ context }) => ({
+  answeringTeam: context.answeringTeam && otherTeam(context.answeringTeam),
+}));
+
+const setRevealed = (
+  context: GameContext,
+  slotIndex: number,
+  revealed: boolean,
+): Question | null =>
+  context.currentQuestion && {
+    ...context.currentQuestion,
+    answers: context.currentQuestion.answers.map((a, i) =>
+      i === slotIndex ? { ...a, revealed } : a,
+    ),
+  };
+
 const revealSlotAndBank = gameAssign(({ context, event }) => {
-  assertEvent(event, ['HOST_MARK_CORRECT', 'HOST_REVEAL_ANSWER']);
-  if (!context.currentQuestion) return {};
-  const answer = context.currentQuestion.answers[event.slotIndex];
-  if (!answer || answer.revealed) return {};
-
-  const answers = context.currentQuestion.answers.map((a, index) =>
-    index === event.slotIndex ? { ...a, revealed: true } : a,
-  );
-
-  return {
-    currentQuestion: { ...context.currentQuestion, answers },
-    boardBank: context.boardBank + answer.points,
-  };
-});
-
-const takeControl = gameAssign(({ context }) => {
-  return { controllingTeam: context.answeringTeam };
-});
-
-const flipControl = gameAssign(({ context }) => {
-  return {
-    controllingTeam: context.controllingTeam
-      ? otherTeam(context.controllingTeam)
-      : null,
-  };
-});
-
-const incrementStrike = gameAssign(({ context }) => {
-  return { strikes: context.strikes + 1 };
-});
-
-const resetStrikes = gameAssign(() => {
-  return { strikes: 0 };
-});
-
-const commitBankToController = gameAssign(({ context }) => {
-  if (!context.controllingTeam) return { boardBank: 0 };
-  const team = context.controllingTeam;
-  const award = context.boardBank * roundMultiplier(context.roundNumber);
-  return {
-    teams: {
-      ...context.teams,
-      [team]: {
-        ...context.teams[team],
-        score: context.teams[team].score + award,
-      },
-    },
-    boardBank: 0,
-  };
-});
-
-const stageStealReveal = gameAssign(({ context, event }) => {
   assertEvent(event, 'HOST_REVEAL_ANSWER');
-  if (!context.currentQuestion) return {};
-  const answer = context.currentQuestion.answers[event.slotIndex];
-  if (!answer || answer.revealed) return {};
-  const answers = context.currentQuestion.answers.map((a, index) =>
-    index === event.slotIndex ? { ...a, revealed: true } : a,
-  );
+  const points = context.currentQuestion?.answers[event.slotIndex].points ?? 0;
   return {
-    currentQuestion: { ...context.currentQuestion, answers },
-    pendingStealSlot: event.slotIndex,
-  };
-});
-
-const commitSteal = gameAssign(({ context }) => {
-  if (context.controllingTeam === null || context.pendingStealSlot === null) {
-    return { boardBank: 0, pendingStealSlot: null };
-  }
-  const stealer = otherTeam(context.controllingTeam);
-  const stolen = context.currentQuestion?.answers[context.pendingStealSlot];
-  const stolenPoints = stolen ? stolen.points : 0;
-  const award =
-    (context.boardBank + stolenPoints) * roundMultiplier(context.roundNumber);
-  return {
-    teams: {
-      ...context.teams,
-      [stealer]: {
-        ...context.teams[stealer],
-        score: context.teams[stealer].score + award,
-      },
-    },
-    boardBank: 0,
-    pendingStealSlot: null,
-  };
-});
-
-const cancelStealReveal = gameAssign(({ context }) => {
-  if (!context.currentQuestion || context.pendingStealSlot === null) {
-    return { pendingStealSlot: null };
-  }
-  const answers = context.currentQuestion.answers.map((a, index) =>
-    index === context.pendingStealSlot ? { ...a, revealed: false } : a,
-  );
-  return {
-    currentQuestion: { ...context.currentQuestion, answers },
-    pendingStealSlot: null,
+    currentQuestion: setRevealed(context, event.slotIndex, true),
+    boardBank: context.boardBank + points,
   };
 });
 
 const revealSlotOnly = gameAssign(({ context, event }) => {
   assertEvent(event, 'HOST_REVEAL_ANSWER');
-  if (!context.currentQuestion) return {};
-  const answer = context.currentQuestion.answers[event.slotIndex];
-  if (!answer || answer.revealed) return {};
-  const answers = context.currentQuestion.answers.map((a, index) =>
-    index === event.slotIndex ? { ...a, revealed: true } : a,
-  );
-  return { currentQuestion: { ...context.currentQuestion, answers } };
-});
-
-const startNextRound = gameAssign(({ context, event }) => {
-  assertEvent(event, 'HOST_NEXT_ROUND');
-  return {
-    strikes: 0,
-    boardBank: 0,
-    answeringTeam: null,
-    controllingTeam: null,
-    faceoffPoints: { home: null, away: null },
-    pendingStealSlot: null,
-    roundNumber: context.roundNumber + 1,
-    currentQuestion: normalizeQuestion(event.question),
-  };
-});
-
-const setWinner = gameAssign(({ context }) => {
-  if (context.targetScore === null) return {};
-  const winner: TeamId | null =
-    context.teams.home.score >= context.targetScore
-      ? 'home'
-      : context.teams.away.score >= context.targetScore
-        ? 'away'
-        : null;
-  return { winner };
+  return { currentQuestion: setRevealed(context, event.slotIndex, true) };
 });
 
 const recordFaceoffAnswer = gameAssign(({ context, event }) => {
-  assertEvent(event, 'HOST_MARK_CORRECT');
-  if (context.answeringTeam === null || !context.currentQuestion) return {};
-  const answer = context.currentQuestion.answers[event.slotIndex];
-  if (!answer) return {};
+  assertEvent(event, 'HOST_REVEAL_ANSWER');
+  if (!context.answeringTeam) return {};
   return {
     faceoffPoints: {
       ...context.faceoffPoints,
-      [context.answeringTeam]: answer.points,
+      [context.answeringTeam]:
+        context.currentQuestion?.answers[event.slotIndex].points ?? null,
     },
   };
 });
 
-const giveControlToOther = gameAssign(({ context }) => {
+const takeControl = gameAssign(({ context }) => ({
+  controllingTeam: context.answeringTeam,
+}));
+
+const giveControlToOther = gameAssign(({ context }) => ({
+  controllingTeam: context.answeringTeam && otherTeam(context.answeringTeam),
+}));
+
+const flipControl = gameAssign(({ context }) => ({
+  controllingTeam:
+    context.controllingTeam && otherTeam(context.controllingTeam),
+}));
+
+const beginPlay = gameAssign(({ context }) => ({
+  strikes: 0,
+  submission: null,
+  answeringTeam: context.controllingTeam,
+}));
+
+const incrementStrike = gameAssign(({ context }) => ({
+  strikes: context.strikes + 1,
+}));
+
+/** One answer for the whole team, given by the top of the lineup by default. */
+const beginSteal = gameAssign(({ context }) => {
+  if (!context.controllingTeam) return {};
+  const stealer = otherTeam(context.controllingTeam);
   return {
-    controllingTeam: context.answeringTeam
-      ? otherTeam(context.answeringTeam)
-      : null,
+    answeringTeam: stealer,
+    submission: null,
+    turn: { ...context.turn, [stealer]: seekConnected(context, stealer, 0) },
   };
 });
 
-const awardBuzz = gameAssign(({ event }) => {
-  assertEvent(event, 'HOST_AWARD_BUZZ');
-  return { answeringTeam: event.teamId };
+const award = (
+  context: GameContext,
+  teamId: TeamId | null,
+  bank: number,
+  stolen: boolean,
+): Partial<GameContext> => {
+  const cleared = {
+    boardBank: 0,
+    pendingStealSlot: null,
+    submission: null,
+    answeringTeam: null,
+  };
+  if (!teamId) return cleared;
+  const points = bank * roundMultiplier(context.roundNumber);
+  const team = context.teams[teamId];
+  return {
+    ...cleared,
+    teams: {
+      ...context.teams,
+      [teamId]: { ...team, score: team.score + points },
+    },
+    lastAward: { teamId, points, stolen },
+  };
+};
+
+const commitBankToController = gameAssign(({ context }) =>
+  award(context, context.controllingTeam, context.boardBank, false),
+);
+
+const stageStealReveal = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_REVEAL_ANSWER');
+  return {
+    currentQuestion: setRevealed(context, event.slotIndex, true),
+    pendingStealSlot: event.slotIndex,
+  };
 });
+
+const cancelStealReveal = gameAssign(({ context }) => {
+  if (context.pendingStealSlot === null) return {};
+  return {
+    currentQuestion: setRevealed(context, context.pendingStealSlot, false),
+    pendingStealSlot: null,
+  };
+});
+
+const commitSteal = gameAssign(({ context }) => {
+  const slot = context.pendingStealSlot;
+  const stolen =
+    slot === null ? 0 : (context.currentQuestion?.answers[slot].points ?? 0);
+  return award(
+    context,
+    context.controllingTeam && otherTeam(context.controllingTeam),
+    context.boardBank + stolen,
+    true,
+  );
+});
+
+const setWinner = gameAssign(({ context }) => ({
+  winner:
+    context.teams.home.score >= context.teams.away.score
+      ? ('home' as const)
+      : ('away' as const),
+}));
+
+/* ---------- fast money ---------- */
+
+const emptyEntries = (): FmEntry[] =>
+  Array.from({ length: FM_QUESTION_COUNT }, () => ({
+    id: null,
+    text: null,
+    slot: null,
+    status: 'empty',
+    suggestion: null,
+    overridden: false,
+    revealed: false,
+  }));
 
 const startFastMoney = gameAssign(({ event }) => {
   assertEvent(event, 'HOST_START_FAST_MONEY');
   return {
     fastMoney: {
       questions: event.questions,
-      player1: [],
-      player2: [],
-      total: 0,
+      playerIds: event.playerIds,
+      turn: 0 as const,
+      entries: [emptyEntries(), emptyEntries()] as [FmEntry[], FmEntry[]],
       won: null,
     },
   };
 });
 
-const submitPlayer1 = gameAssign(({ context, event }) => {
-  assertEvent(event, 'HOST_FM_SUBMIT_ANSWERS');
-  if (!context.fastMoney) return {};
-  return { fastMoney: { ...context.fastMoney, player1: event.slots } };
+const startClock = gameAssign(({ context }) => {
+  const totalMs =
+    context.settings.fmSeconds[context.fastMoney?.turn ?? 0] * 1000;
+  return { clock: { endsAt: Date.now() + totalMs, totalMs } };
 });
 
-const submitPlayer2 = gameAssign(({ context, event }) => {
-  assertEvent(event, 'HOST_FM_SUBMIT_ANSWERS');
-  if (!context.fastMoney) return {};
-  return { fastMoney: { ...context.fastMoney, player2: event.slots } };
-});
+const stopClock = gameAssign(() => ({ clock: null }));
 
-const tallyFastMoney = gameAssign(({ context }) => {
+/** Updates one of the current Fast Money player's entries. */
+const editEntry = (
+  context: GameContext,
+  index: number,
+  change: Partial<FmEntry>,
+): Partial<GameContext> => {
   const fm = context.fastMoney;
   if (!fm) return {};
-  const pointsFor = (questionIndex: number, slot: number | null): number => {
-    if (slot === null) return 0;
-    return fm.questions[questionIndex]?.answers[slot]?.points ?? 0;
+  const entries: [FmEntry[], FmEntry[]] = [...fm.entries];
+  entries[fm.turn] = entries[fm.turn].map((entry, i) =>
+    i === index ? { ...entry, ...change } : entry,
+  );
+  return { fastMoney: { ...fm, entries } };
+};
+
+const submitFmAnswer = gameAssign(({ context, event }) => {
+  assertEvent(event, 'SUBMIT_FM_ANSWER');
+  return {
+    ...editEntry(context, event.questionIndex, {
+      id: context.nextSubmissionId,
+      text: event.text,
+      status: 'judging',
+    }),
+    nextSubmissionId: context.nextSubmissionId + 1,
   };
+});
+
+const setFmSlot = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_FM_SET_SLOT');
+  return editEntry(context, event.questionIndex, {
+    slot: event.slot,
+    overridden: true,
+  });
+});
+
+const revealFmEntry = gameAssign(({ context, event }) => {
+  assertEvent(event, 'HOST_FM_REVEAL');
+  return editEntry(context, event.questionIndex, { revealed: true });
+});
+
+const nextFmPlayer = gameAssign(({ context }) => ({
+  fastMoney: context.fastMoney && { ...context.fastMoney, turn: 1 as const },
+}));
+
+const settleFastMoney = gameAssign(({ context }) => {
+  const fm = context.fastMoney;
+  if (!fm) return {};
   let total = 0;
-  fm.player1.forEach((slot, index) => {
-    total += pointsFor(index, slot);
-  });
-  fm.player2.forEach((slot, index) => {
-    if (slot !== null && slot === fm.player1[index]) return; // duplicate scores 0
-    total += pointsFor(index, slot);
-  });
-  return { fastMoney: { ...fm, total, won: total >= 200 } };
+  for (const turn of [0, 1] as const) {
+    fm.entries[turn].forEach((_, i) => (total += fmPoints(context, turn, i)));
+  }
+  return { fastMoney: { ...fm, won: total >= context.settings.fmGoal } };
 });
 
 export const actions = {
-  setPresence,
-  clearPresence,
+  setDisplayPresence,
+  setPlayerPresence,
+  joinPlayer,
+  movePlayer,
+  removePlayer,
+  setActivePlayer,
   setTeamName,
-  setTargetScore,
-  loadQuestion,
+  setSettings,
+  startGame,
+  swapQuestion,
+  startNextRound,
+  playAgain,
   setAnsweringTeam,
+  submitAnswer,
+  clearSubmission,
+  applyJudgeResult,
+  advanceTurn,
   flipAnsweringTeam,
   revealSlotAndBank,
-  takeControl,
-  flipControl,
+  revealSlotOnly,
   recordFaceoffAnswer,
+  takeControl,
   giveControlToOther,
-  awardBuzz,
+  flipControl,
+  beginPlay,
   incrementStrike,
-  resetStrikes,
+  beginSteal,
   commitBankToController,
   stageStealReveal,
-  commitSteal,
   cancelStealReveal,
-  revealSlotOnly,
-  startNextRound,
+  commitSteal,
   setWinner,
   startFastMoney,
-  submitPlayer1,
-  submitPlayer2,
-  tallyFastMoney,
+  startClock,
+  stopClock,
+  submitFmAnswer,
+  setFmSlot,
+  revealFmEntry,
+  nextFmPlayer,
+  settleFastMoney,
+
+  cueBuzzerOpen: sendCue(() => ({ cue: 'buzzerOpen' })),
+  cueBuzz: sendCue((context) => ({
+    cue: 'buzz',
+    teamId: context.answeringTeam as TeamId,
+  })),
+  cueReveal: sendCue((_, event) => {
+    assertEvent(event, 'HOST_REVEAL_ANSWER');
+    return { cue: 'reveal', slotIndex: event.slotIndex };
+  }),
+  /** Face-off and steal misses show a single X; they do not add up. */
+  cueMiss: sendCue(() => ({ cue: 'strike', count: 1 })),
+  cueStrike: sendCue((context) => ({ cue: 'strike', count: context.strikes })),
+  cueSteal: sendCue(() => ({ cue: 'steal' })),
+  cueRoundWin: sendCue((context) => ({
+    cue: 'roundWin',
+    teamId: context.lastAward?.teamId ?? null,
+  })),
+  cueFmReveal: sendCue((context, event) => {
+    assertEvent(event, 'HOST_FM_REVEAL');
+    const turn = context.fastMoney?.turn ?? 0;
+    return {
+      cue: 'fmReveal',
+      points: fmPoints(context, turn, event.questionIndex),
+    };
+  }),
+  cueFmDuplicate: sendCue((_, event) => {
+    assertEvent(event, 'SUBMIT_FM_ANSWER');
+    return { cue: 'fmDuplicate', questionIndex: event.questionIndex };
+  }),
+  cueTimeUp: sendCue(() => ({ cue: 'timeUp' })),
+  cueWin: sendCue(() => ({ cue: 'win' })),
 };

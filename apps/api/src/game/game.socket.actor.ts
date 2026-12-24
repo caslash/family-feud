@@ -1,152 +1,151 @@
-import type { GameSocketActorEvent } from '@family-feud/types';
-import type { Server, Socket } from 'socket.io';
+import type {
+  ClientRole,
+  Cue,
+  ErrorCode,
+  ErrorMessage,
+} from '@family-feud/types';
+import type { Namespace, Socket } from 'socket.io';
 import { fromCallback } from 'xstate';
-import type { ClientRole, TeamId } from './game.types';
+import type { GameEvent } from './game.events';
+import {
+  parseFastMoneyPlayers,
+  parseHostEvent,
+  parsePlayerEvent,
+} from './game.inbound';
 import type { QuestionProvider } from './game.questions';
+import { FM_QUESTION_COUNT } from './game.rules';
 
-export type SocketActorInput = {
-  io: Server;
+export interface SocketActorInput {
+  io: Namespace;
   roomId: string;
   questions: QuestionProvider;
-};
+}
 
-/** Fast Money always asks the same fixed number of questions. */
-const FAST_MONEY_QUESTION_COUNT = 5;
+/** Set by the gateway once it has checked who is connecting. */
+export interface SocketIdentity {
+  roomCode: string;
+  role: ClientRole;
+  playerId?: string;
+}
 
-// Client-emitted machine events the socket actor forwards inbound. Server-
-// derived events (CLIENT_CONNECTED / CLIENT_DISCONNECTED) are handled
-// separately below and are never accepted directly off the wire.
-// HOST_START_GAME / HOST_NEXT_ROUND / HOST_START_FAST_MONEY are handled by
-// dedicated handlers below (they fetch questions server-side) and are
-// deliberately excluded from this generic pass-through list.
-const HOST_EVENT_TYPES = [
-  'HOST_SET_TEAM_NAME',
-  'HOST_SET_TARGET_SCORE',
-  'HOST_OPEN_BUZZER',
-  'HOST_MARK_CORRECT',
-  'HOST_MARK_WRONG',
-  'HOST_REVEAL_ANSWER',
-  'HOST_STRIKE',
-  'HOST_CONFIRM_STEAL',
-  'HOST_CANCEL_STEAL',
-  'HOST_AWARD_BUZZ',
-  'HOST_PLAY',
-  'HOST_PASS',
-  'HOST_FM_END_ANSWERING',
-  'HOST_FM_SUBMIT_ANSWERS',
-  'HOST_FM_CONTINUE',
-] as const;
+export const identityOf = (socket: Pick<Socket, 'data'>) =>
+  socket.data as Partial<SocketIdentity>;
 
-// Events a player (identified by a handshake teamId) may emit. The payload's
-// teamId is never trusted — see PLAYER_EVENT_TYPES handling below.
-const PLAYER_EVENT_TYPES = ['BUZZ', 'PLAY', 'PASS'] as const;
+/** xstate needs a `type` on every event, so a cue travels inside one. */
+export type SocketActorEvent = { type: 'CUE' } & Cue;
 
-export const socketActor = fromCallback<GameSocketActorEvent, SocketActorInput>(
-  ({ input, sendBack, receive }) => {
-    const { io, roomId, questions } = input;
+/** Bridges one room's sockets and its machine, for the life of the room. */
+export const socketActor = fromCallback<
+  SocketActorEvent,
+  SocketActorInput,
+  GameEvent
+>(({ input, sendBack, receive }) => {
+  const { io, roomId, questions } = input;
 
-    // Row ids already served this game; passed as exclusions so questions never
-    // repeat. Scoped to the actor (one per room) and discarded on teardown.
-    const servedIds = new Set<string>();
+  /** Questions this room has already seen, across every game it plays. */
+  const servedIds = new Set<string>();
 
-    const onConnection = (socket: Socket) => {
-      // Relies on the gateway's synchronous socket.join(roomCode) (the
-      // default in-memory adapter) having already completed by the time this
-      // connection handler runs, so socket.rooms reflects membership here.
-      if (!socket.rooms.has(roomId)) return;
+  const fail = (socket: Socket, code: ErrorCode, message: string) =>
+    socket.emit('ERROR', { code, message } satisfies ErrorMessage);
 
-      const role = socket.handshake.query.role as ClientRole;
-      const teamId = socket.handshake.query.teamId as TeamId | undefined;
+  const pickStandard = (
+    socket: Socket,
+    type: 'HOST_START_GAME' | 'HOST_NEXT_ROUND' | 'HOST_SKIP_QUESTION',
+  ) => {
+    const picked = questions.getRandomStandard(servedIds);
+    if (!picked) {
+      fail(socket, 'NO_QUESTIONS', 'Every question has been used.');
+      return;
+    }
+    servedIds.add(picked.id);
+    sendBack({ type, question: picked.question });
+  };
 
-      sendBack({ type: 'CLIENT_CONNECTED', role, teamId });
-
-      // Host-authoritative transport edge: HOST_* events are only accepted
-      // from sockets that authenticated as the host.
-      if (role === 'host') {
-        for (const type of HOST_EVENT_TYPES) {
-          socket.on(type, (data: unknown) => {
-            if (!data || typeof data !== 'object') return;
-            // Spread first, force the trusted `type` last — a `type` field
-            // inside client-supplied `data` must never override the
-            // registered (allowlisted) event name.
-            sendBack({ ...(data as Record<string, unknown>), type });
-          });
+  const onHostMessage = (socket: Socket, type: string, payload: unknown) => {
+    switch (type) {
+      case 'HOST_START_GAME':
+      case 'HOST_NEXT_ROUND':
+      case 'HOST_SKIP_QUESTION':
+        return pickStandard(socket, type);
+      case 'HOST_START_FAST_MONEY': {
+        const playerIds = parseFastMoneyPlayers(payload);
+        const picks = questions.getRandomFastMoney(
+          FM_QUESTION_COUNT,
+          servedIds,
+        );
+        if (!playerIds) {
+          return fail(socket, 'BAD_REQUEST', 'Pick two players first.');
         }
-
-        socket.on('HOST_START_GAME', () => {
-          void (async () => {
-            const picked = await questions.getRandomStandard([...servedIds]);
-            if (!picked) {
-              socket.emit('ERROR', { message: 'No questions available' });
-              return;
-            }
-            servedIds.add(picked.id);
-            sendBack({ type: 'HOST_START_GAME', question: picked.question });
-          })();
-        });
-
-        socket.on('HOST_NEXT_ROUND', () => {
-          void (async () => {
-            const picked = await questions.getRandomStandard([...servedIds]);
-            if (!picked) {
-              socket.emit('ERROR', { message: 'No questions available' });
-              return;
-            }
-            servedIds.add(picked.id);
-            sendBack({ type: 'HOST_NEXT_ROUND', question: picked.question });
-          })();
-        });
-
-        socket.on('HOST_START_FAST_MONEY', () => {
-          void (async () => {
-            const picks = await questions.getRandomFastMoney(
-              FAST_MONEY_QUESTION_COUNT,
-              [...servedIds],
-            );
-            if (picks.length < FAST_MONEY_QUESTION_COUNT) {
-              socket.emit('ERROR', {
-                message: 'Not enough Fast Money questions',
-              });
-              return;
-            }
-            for (const p of picks) servedIds.add(p.id);
-            sendBack({
-              type: 'HOST_START_FAST_MONEY',
-              questions: picks.map((p) => p.question),
-            });
-          })();
+        if (picks.length < FM_QUESTION_COUNT) {
+          return fail(
+            socket,
+            'NO_QUESTIONS',
+            'There are not enough Fast Money questions left.',
+          );
+        }
+        for (const { id } of picks) servedIds.add(id);
+        return sendBack({
+          type,
+          questions: picks.map((p) => p.question),
+          playerIds,
         });
       }
-
-      // Player-only events. teamId is always derived from the socket's
-      // handshake, never trusted from the payload — otherwise a player could
-      // spoof the other team. Sockets without a handshake teamId (host,
-      // board) cannot emit these at all.
-      if (teamId) {
-        for (const type of PLAYER_EVENT_TYPES) {
-          socket.on(type, (data: unknown) => {
-            if (!data || typeof data !== 'object') return;
-            sendBack({
-              ...(data as Record<string, unknown>),
-              type,
-              teamId,
-            });
-          });
-        }
+      default: {
+        const event = parseHostEvent(type, payload);
+        if (event) sendBack(event);
       }
+    }
+  };
 
-      socket.on('disconnect', () => {
-        sendBack({ type: 'CLIENT_DISCONNECTED', role, teamId });
+  const setPresence = (identity: SocketIdentity, connected: boolean) => {
+    if (identity.role === 'player') {
+      sendBack({
+        type: 'PLAYER_PRESENCE',
+        playerId: identity.playerId!,
+        connected,
       });
-    };
+    } else {
+      sendBack({ type: 'DISPLAY_PRESENCE', role: identity.role, connected });
+    }
+  };
 
-    io.on('connection', onConnection);
+  const onConnection = (socket: Socket) => {
+    // The gateway's own connection handler runs first and fills this in.
+    if (identityOf(socket).roomCode !== roomId) return;
+    const identity = socket.data as SocketIdentity;
 
-    receive((event) => io.to(roomId).emit(event.type, event));
+    socket.onAny((type: string, payload: unknown) => {
+      if (identity.role === 'host') {
+        onHostMessage(socket, type, payload);
+      } else if (identity.role === 'player') {
+        const event = parsePlayerEvent(type, payload, identity.playerId!);
+        if (event) sendBack(event);
+      }
+    });
 
-    return () => {
-      io.to(roomId).disconnectSockets(true);
-      io.off('connection', onConnection);
-    };
-  },
-);
+    socket.on('disconnect', () => {
+      // A phone that wakes up reconnects before its old socket times out, so
+      // only the last socket for a seat marks it as gone.
+      const stillHere = [...io.sockets.values()].some((other) => {
+        const o = identityOf(other);
+        return (
+          other.id !== socket.id &&
+          o.roomCode === roomId &&
+          o.role === identity.role &&
+          o.playerId === identity.playerId
+        );
+      });
+      if (!stillHere) setPresence(identity, false);
+    });
+
+    setPresence(identity, true);
+  };
+
+  io.on('connection', onConnection);
+  receive(({ type, ...cue }) => io.to(roomId).emit(type, cue));
+
+  return () => {
+    io.off('connection', onConnection);
+    io.in(roomId).disconnectSockets(true);
+  };
+});

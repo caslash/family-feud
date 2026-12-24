@@ -1,18 +1,14 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
+import { defineConfig } from 'vite'
 
-// https://vite.dev/config/
+const api = 'http://localhost:3000'
+
 export default defineConfig({
   plugins: [react()],
   server: {
-    proxy: {
-      '/api': {
-        target: 'http://localhost:3000',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/api/, ''),
-      },
-    },
+    host: true, // reachable from phones during development too
+    proxy: { '/api': api, '/socket.io': { target: api, ws: true } },
   },
   test: {
     environment: 'jsdom',

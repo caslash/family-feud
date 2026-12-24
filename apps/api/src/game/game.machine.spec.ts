@@ -1,912 +1,529 @@
-import type { GameSocketActorEvent } from '@family-feud/types';
-import type { Server } from 'socket.io';
+import type { Cue, Question } from '@family-feud/types';
+import type { Namespace } from 'socket.io';
 import { createActor, type Actor } from 'xstate';
+import type { GameEvent } from './game.events';
 import { createGameMachine } from './game.machine';
-import type { Question } from './game.types';
+import { boardView, hostView, phaseOf, playerView } from './game.views';
 
-/**
- * The socketActor stub captures every event the machine sends via
- * sendTo('socket', …). vi.hoisted is required so socketState is accessible
- * inside the vi.mock factory, which is hoisted above all imports.
- */
-const socketState = vi.hoisted(() => ({
-  received: [] as GameSocketActorEvent[],
-  sendBack: null as ((e: GameSocketActorEvent) => void) | null,
-}));
-
+const sent = vi.hoisted(() => [] as Cue[]);
 vi.mock('./game.socket.actor', async () => {
   const { fromCallback } = await import('xstate');
   return {
-    socketActor: fromCallback<GameSocketActorEvent, unknown>(
-      ({ sendBack, receive }) => {
-        socketState.sendBack = sendBack;
-        receive((e: GameSocketActorEvent) => socketState.received.push(e));
-        return () => {};
-      },
+    socketActor: fromCallback(({ receive }) =>
+      receive((event) => sent.push(event as unknown as Cue)),
     ),
   };
 });
 
-function makeQuestion(prompt = 'Q1'): Question {
-  return {
-    prompt,
-    answers: [
-      { text: 'first', points: 30, revealed: false },
-      { text: 'second', points: 20, revealed: false },
-      { text: 'third', points: 10, revealed: false },
-    ],
-  };
-}
+type Game = Actor<ReturnType<typeof createGameMachine>>;
 
-function makeActor() {
-  return createActor(
+const question = (prompt = 'Q'): Question => ({
+  prompt,
+  answers: ['first', 'second', 'third'].map((text, i) => ({
+    text,
+    points: 30 - i * 10,
+    revealed: true, // the machine must hide these itself
+  })),
+});
+const fmQuestions = Array.from({ length: 5 }, (_, i) => ({
+  prompt: `FM${i}`,
+  answers: [
+    { text: 'alpha', points: 40, revealed: false },
+    { text: 'beta', points: 25, revealed: false },
+  ],
+}));
+
+const HOME = ['h1', 'h2', 'h3'];
+const AWAY = ['a1', 'a2'];
+
+function lobby(): Game {
+  sent.length = 0;
+  const game = createActor(
     createGameMachine({
-      io: {} as unknown as Server,
-      roomId: 'ROOM1',
+      io: {} as Namespace,
+      roomId: 'BCDF',
       questions: {
-        getRandomStandard: () => Promise.resolve(null),
-        getRandomFastMoney: () => Promise.resolve([]),
+        getRandomStandard: () => null,
+        getRandomFastMoney: () => [],
       },
     }),
   ).start();
-}
-
-function connectEveryone(actor: Actor<ReturnType<typeof createGameMachine>>) {
-  actor.send({ type: 'CLIENT_CONNECTED', role: 'host' });
-  actor.send({ type: 'CLIENT_CONNECTED', role: 'board' });
-  actor.send({ type: 'CLIENT_CONNECTED', role: 'player', teamId: 'home' });
-  actor.send({ type: 'CLIENT_CONNECTED', role: 'player', teamId: 'away' });
-}
-
-function setUpTeams(actor: Actor<ReturnType<typeof createGameMachine>>) {
-  actor.send({ type: 'HOST_SET_TEAM_NAME', teamId: 'home', name: 'Home Team' });
-  actor.send({ type: 'HOST_SET_TEAM_NAME', teamId: 'away', name: 'Away Team' });
-  actor.send({ type: 'HOST_SET_TARGET_SCORE', targetScore: 100 });
-}
-
-/** Drives the actor from a fresh lobby all the way to `roundActive.play.awaitingGuess`,
- * with `home` as the controlling team, via a face-off `home` wins outright. */
-function startAndReachPlay(actor: Actor<ReturnType<typeof createGameMachine>>) {
-  connectEveryone(actor);
-  setUpTeams(actor);
-  actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-  actor.send({ type: 'HOST_OPEN_BUZZER' });
-  actor.send({ type: 'BUZZ', teamId: 'home' });
-  actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 });
-  actor.send({ type: 'PLAY', teamId: 'home' });
-}
-
-/** Five Fast Money questions, each with answers worth 40 / 30 / 20. */
-function fmQuestions(): Question[] {
-  return [0, 1, 2, 3, 4].map((n) => ({
-    prompt: `FM${n}`,
-    answers: [
-      { text: 'a', points: 40, revealed: false },
-      { text: 'b', points: 30, revealed: false },
-      { text: 'c', points: 20, revealed: false },
-    ],
-  }));
-}
-
-/** Drives a fresh actor to `fastMoney.setup` with `away` as the winning team. */
-function reachFastMoney(actor: Actor<ReturnType<typeof createGameMachine>>) {
-  connectEveryone(actor);
-  actor.send({ type: 'HOST_SET_TEAM_NAME', teamId: 'home', name: 'Home' });
-  actor.send({ type: 'HOST_SET_TEAM_NAME', teamId: 'away', name: 'Away' });
-  actor.send({ type: 'HOST_SET_TARGET_SCORE', targetScore: 100 });
-  actor.send({
-    type: 'HOST_START_GAME',
-    question: {
-      prompt: 'Big points',
-      answers: [{ text: 'huge', points: 150, revealed: false }],
-    },
-  });
-  actor.send({ type: 'HOST_OPEN_BUZZER' });
-  actor.send({ type: 'BUZZ', teamId: 'away' });
-  actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 }); // #1 -> control
-  actor.send({ type: 'PLAY', teamId: 'away' });
-  actor.send({ type: 'HOST_STRIKE' }); // single-answer board already complete
-}
-
-describe('game machine', () => {
-  beforeEach(() => {
-    socketState.received = [];
-    socketState.sendBack = null;
-  });
-
-  describe('lobby', () => {
-    it('rejects HOST_START_GAME until everyone is connected, teams named, and target set', () => {
-      const actor = makeActor();
-
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      expect(actor.getSnapshot().value).toBe('lobby');
-
-      connectEveryone(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      expect(actor.getSnapshot().value).toBe('lobby');
-
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      expect(actor.getSnapshot().value).not.toBe('lobby');
-    });
-
-    it('starts the game and loads the question once all conditions are met', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({
-        type: 'HOST_START_GAME',
-        question: makeQuestion('Face-off question'),
-      });
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({ roundActive: { faceoff: 'ready' } });
-      expect(snapshot.context.currentQuestion?.prompt).toBe(
-        'Face-off question',
-      );
-    });
-  });
-
-  describe('face-off', () => {
-    it('keeps the buzzer locked until the host opens it', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'ready' },
-      });
-
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'buzzerOpen' },
-      });
-    });
-
-    it('the first BUZZ wins; a later BUZZ is a no-op', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-
-      actor.send({ type: 'BUZZ', teamId: 'away' });
-      expect(actor.getSnapshot().context.answeringTeam).toBe('away');
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'firstAnswer' },
-      });
-
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      expect(actor.getSnapshot().context.answeringTeam).toBe('away');
-    });
-
-    it('the #1 answer wins control automatically for the buzz-winner', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'away' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 }); // 30 = top answer
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({
-        roundActive: { faceoff: 'controlDecision' },
-      });
-      expect(snapshot.context.controllingTeam).toBe('away');
-      expect(snapshot.context.boardBank).toBe(30);
-    });
-
-    it('both teams strike then bounce back until someone is correct', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-
-      actor.send({ type: 'HOST_MARK_WRONG' }); // home strikes -> away's turn
-      expect(actor.getSnapshot().context.answeringTeam).toBe('away');
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'secondAnswer' },
-      });
-
-      actor.send({ type: 'HOST_MARK_WRONG' }); // away strikes too -> bounceBack
-      expect(actor.getSnapshot().context.answeringTeam).toBe('home');
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'bounceBack' },
-      });
-
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 2 });
-      expect(actor.getSnapshot().context.controllingTeam).toBe('home');
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'controlDecision' },
-      });
-    });
-
-    it('a lower first answer is beaten by a higher second answer', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 2 }); // home: 10, not #1
-
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'secondAnswer' },
-      });
-      expect(actor.getSnapshot().context.answeringTeam).toBe('away');
-
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 1 }); // away: 20 > 10
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({
-        roundActive: { faceoff: 'controlDecision' },
-      });
-      expect(snapshot.context.controllingTeam).toBe('away');
-      expect(snapshot.context.boardBank).toBe(30); // both face-off answers banked
-    });
-
-    it('a lower second answer leaves control with the first team', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 1 }); // home: 20, not #1
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 2 }); // away: 10 < 20
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({
-        roundActive: { faceoff: 'controlDecision' },
-      });
-      expect(snapshot.context.controllingTeam).toBe('home');
-    });
-
-    it('if the buzz-winner strikes, a correct second answer takes control', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_WRONG' }); // home strikes
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 1 }); // away answers
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({
-        roundActive: { faceoff: 'controlDecision' },
-      });
-      expect(snapshot.context.controllingTeam).toBe('away');
-    });
-
-    it('controlDecision: only the deciding team may PLAY or PASS', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 });
-
-      actor.send({ type: 'PLAY', teamId: 'away' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'controlDecision' },
-      });
-
-      actor.send({ type: 'PLAY', teamId: 'home' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: 'awaitingGuess' },
-      });
-      expect(actor.getSnapshot().context.controllingTeam).toBe('home');
-    });
-
-    it('PASS flips control to the other team', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 });
-      actor.send({ type: 'PASS', teamId: 'home' });
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({
-        roundActive: { play: 'awaitingGuess' },
-      });
-      expect(snapshot.context.controllingTeam).toBe('away');
-    });
-  });
-
-  describe('play', () => {
-    it('clearing the board commits the bank to the controlling team, no steal', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor); // home controls, slot 0 (30) already revealed, boardBank=30
-
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 1 }); // +20 => 50
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 2 }); // +10 => 60, board complete
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({ roundEnd: 'awaitingNextRound' });
-      expect(snapshot.context.teams.home.score).toBe(60);
-      expect(snapshot.context.teams.away.score).toBe(0);
-      expect(snapshot.context.boardBank).toBe(0);
-    });
-
-    it('three strikes moves to steal', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor);
-
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: 'awaitingGuess' },
-      });
-
-      actor.send({ type: 'HOST_STRIKE' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: { steal: 'awaitingStealGuess' } },
-      });
-      expect(actor.getSnapshot().context.strikes).toBe(3);
-    });
-
-    it('a successful steal banks on confirm and awards the whole bank', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor); // home controls, boardBank=30 from the face-off
-
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: { steal: 'awaitingStealGuess' } },
-      });
-
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 1 }); // stage away's steal
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: { steal: 'confirmingSteal' } },
-      });
-      expect(actor.getSnapshot().context.teams.away.score).toBe(0); // not yet banked
-
-      actor.send({ type: 'HOST_CONFIRM_STEAL' });
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({ roundEnd: 'revealingBoard' });
-      expect(snapshot.context.teams.away.score).toBe(50); // (30 + 20) * 1
-      expect(snapshot.context.teams.home.score).toBe(0);
-      expect(snapshot.context.boardBank).toBe(0);
-    });
-
-    it('cancelling a staged steal rolls back the reveal and keeps the bank', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor);
-
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 1 });
-      actor.send({ type: 'HOST_CANCEL_STEAL' });
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({
-        roundActive: { play: { steal: 'awaitingStealGuess' } },
-      });
-      expect(snapshot.context.currentQuestion?.answers[1].revealed).toBe(false);
-      expect(snapshot.context.teams.away.score).toBe(0);
-    });
-
-    it('clicking an already-revealed slot during the steal does nothing', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor); // slot 0 already revealed from the face-off
-
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 0 }); // already revealed
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({
-        roundActive: { play: { steal: 'awaitingStealGuess' } },
-      });
-      expect(snapshot.context.teams.away.score).toBe(0);
-    });
-
-    it('a failed steal leaves the bank with the controlling team', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor); // home controls, boardBank=30
-
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' }); // steal attempt misses
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({ roundEnd: 'revealingBoard' });
-      expect(snapshot.context.teams.home.score).toBe(30);
-      expect(snapshot.context.teams.away.score).toBe(0);
-    });
-  });
-
-  describe('round end and game over', () => {
-    it('HOST_NEXT_ROUND resets round state and returns to faceoff.ready, keeping scores', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor);
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 1 });
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 2 }); // board complete, home=60
-
-      actor.send({
-        type: 'HOST_NEXT_ROUND',
-        question: makeQuestion('Round 2'),
-      });
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({ roundActive: { faceoff: 'ready' } });
-      expect(snapshot.context.strikes).toBe(0);
-      expect(snapshot.context.boardBank).toBe(0);
-      expect(snapshot.context.controllingTeam).toBeNull();
-      expect(snapshot.context.answeringTeam).toBeNull();
-      expect(snapshot.context.currentQuestion?.prompt).toBe('Round 2');
-      expect(snapshot.context.teams.home.score).toBe(60);
-      expect(snapshot.context.roundNumber).toBe(2);
-    });
-
-    it('reaching the target routes the winning team into fast money', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor); // targetScore = 100
-      actor.send({
-        type: 'HOST_START_GAME',
-        question: {
-          prompt: 'Big points',
-          answers: [{ text: 'huge', points: 150, revealed: false }],
-        },
-      });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'away' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 });
-      actor.send({ type: 'PLAY', teamId: 'away' });
-      actor.send({ type: 'HOST_STRIKE' }); // board is already fully revealed (1 answer)
-
-      // With a single-answer board, the face-off reveal already clears it —
-      // control goes straight to roundEnd, then on to fast money. This test's
-      // unique coverage beyond the "fast money" describe block below is
-      // pinning the winning team's exact banked score.
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toEqual({ fastMoney: 'setup' });
-      expect(snapshot.context.teams.away.score).toBe(150);
-    });
-
-    it('requires the host to click through remaining slots before advancing', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor); // home controls, slot 0 (30) revealed, boardBank=30
-
-      // Strike out so the round ends with the board incomplete.
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' });
-      actor.send({ type: 'HOST_STRIKE' }); // -> steal
-      actor.send({ type: 'HOST_STRIKE' }); // steal misses -> roundEnd
-
-      expect(actor.getSnapshot().value).toEqual({ roundEnd: 'revealingBoard' });
-
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 1 });
-      expect(actor.getSnapshot().value).toEqual({ roundEnd: 'revealingBoard' });
-      expect(
-        actor.getSnapshot().context.currentQuestion?.answers[1].revealed,
-      ).toBe(true);
-
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 2 }); // board now complete
-      expect(actor.getSnapshot().value).toEqual({
-        roundEnd: 'awaitingNextRound',
-      });
-    });
-  });
-
-  describe('point multipliers', () => {
-    function clearBoardAsHome(
-      actor: Actor<ReturnType<typeof createGameMachine>>,
-    ) {
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 }); // #1 answer -> control
-      actor.send({ type: 'PLAY', teamId: 'home' });
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 1 });
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 2 }); // board complete
+  for (const [ids, teamId] of [
+    [HOME, 'home'],
+    [AWAY, 'away'],
+  ] as const) {
+    for (const playerId of ids) {
+      game.send({ type: 'JOIN', playerId, name: playerId, teamId });
     }
+  }
+  return game;
+}
+const send = (game: Game, ...events: (GameEvent | GameEvent['type'])[]) =>
+  events.forEach((e) =>
+    game.send(typeof e === 'string' ? ({ type: e } as GameEvent) : e),
+  );
+const reveal = (slotIndex: number): GameEvent => ({
+  type: 'HOST_REVEAL_ANSWER',
+  slotIndex,
+});
+const phase = (game: Game) => phaseOf(game.getSnapshot().value);
+const ctx = (game: Game) => game.getSnapshot().context;
+const active = (game: Game) => boardView(ctx(game), phase(game)).activePlayerId;
 
-    it('doubles in round 3 and triples in round 4', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      actor.send({ type: 'HOST_SET_TEAM_NAME', teamId: 'home', name: 'Home' });
-      actor.send({ type: 'HOST_SET_TEAM_NAME', teamId: 'away', name: 'Away' });
-      actor.send({ type: 'HOST_SET_TARGET_SCORE', targetScore: 100000 });
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
+function started(): Game {
+  const game = lobby();
+  send(game, { type: 'HOST_START_GAME', question: question() });
+  return game;
+}
+/** Home wins the face-off with the top answer and plays. */
+function playing(): Game {
+  const game = started();
+  send(
+    game,
+    'HOST_OPEN_BUZZER',
+    { type: 'BUZZ', playerId: 'h1' },
+    reveal(0),
+    'HOST_PLAY',
+  );
+  return game;
+}
+function wonBy(target = 50): Game {
+  const game = lobby();
+  send(
+    game,
+    { type: 'HOST_SET_SETTINGS', settings: { targetScore: target } },
+    { type: 'HOST_START_GAME', question: question() },
+    'HOST_OPEN_BUZZER',
+    { type: 'BUZZ', playerId: 'h1' },
+    reveal(0),
+    'HOST_PLAY',
+    reveal(1),
+    reveal(2),
+  );
+  return game;
+}
 
-      clearBoardAsHome(actor); // round 1: 60 * 1
-      expect(actor.getSnapshot().context.teams.home.score).toBe(60);
+describe('lobby', () => {
+  it('needs a connected player on both teams', () => {
+    const game = lobby();
+    for (const playerId of AWAY) {
+      send(game, { type: 'PLAYER_PRESENCE', playerId, connected: false });
+    }
+    send(game, { type: 'HOST_START_GAME', question: question() });
+    expect(phase(game)).toBe('lobby');
+    send(
+      game,
+      { type: 'PLAYER_PRESENCE', playerId: 'a2', connected: true },
+      { type: 'HOST_START_GAME', question: question() },
+    );
+    expect(phase(game)).toBe('faceoffReady');
+  });
 
-      actor.send({ type: 'HOST_NEXT_ROUND', question: makeQuestion() });
-      clearBoardAsHome(actor); // round 2: +60 * 1 => 120
-      expect(actor.getSnapshot().context.teams.home.score).toBe(120);
+  it('lets players switch teams only before the game starts', () => {
+    const game = lobby();
+    const swap: GameEvent = {
+      type: 'JOIN',
+      playerId: 'h1',
+      name: 'Zed',
+      teamId: 'away',
+    };
+    send(game, swap);
+    expect(ctx(game).lineup).toEqual({
+      home: ['h2', 'h3'],
+      away: ['a1', 'a2', 'h1'],
+    });
+    send(
+      game,
+      { type: 'HOST_START_GAME', question: question() },
+      { ...swap, teamId: 'home' },
+    );
+    expect(ctx(game).players.h1.teamId).toBe('away');
+  });
+});
 
-      actor.send({ type: 'HOST_NEXT_ROUND', question: makeQuestion() });
-      clearBoardAsHome(actor); // round 3: +60 * 2 => 240
-      expect(actor.getSnapshot().context.teams.home.score).toBe(240);
+describe('face-off', () => {
+  it('only lets the two players who are up buzz, first one wins', () => {
+    const game = started();
+    send(game, { type: 'BUZZ', playerId: 'h1' });
+    expect(phase(game)).toBe('faceoffReady');
+    send(game, 'HOST_OPEN_BUZZER', { type: 'BUZZ', playerId: 'h2' });
+    expect(phase(game)).toBe('buzzerOpen');
+    send(
+      game,
+      { type: 'BUZZ', playerId: 'a1' },
+      { type: 'BUZZ', playerId: 'h1' },
+    );
+    expect(active(game)).toBe('a1');
+  });
 
-      actor.send({ type: 'HOST_NEXT_ROUND', question: makeQuestion() });
-      clearBoardAsHome(actor); // round 4: +60 * 3 => 420
-      expect(actor.getSnapshot().context.teams.home.score).toBe(420);
+  it('gives control to the higher answer', () => {
+    const game = started();
+    send(game, 'HOST_OPEN_BUZZER', { type: 'BUZZ', playerId: 'h1' }, reveal(2));
+    expect(active(game)).toBe('a1');
+    send(game, reveal(1));
+    expect(phase(game)).toBe('controlDecision');
+    expect(ctx(game).controllingTeam).toBe('away');
+    expect(ctx(game).boardBank).toBe(30);
+  });
 
-      actor.send({ type: 'HOST_NEXT_ROUND', question: makeQuestion() });
-      clearBoardAsHome(actor); // round 5: +60 * 3 => 600 (multiplier plateaus at x3)
-      expect(actor.getSnapshot().context.teams.home.score).toBe(600);
+  it('keeps control with the first team when the second does worse', () => {
+    const game = started();
+    send(
+      game,
+      'HOST_OPEN_BUZZER',
+      { type: 'BUZZ', playerId: 'h1' },
+      reveal(1),
+      reveal(1), // already up: must not count as the second answer
+    );
+    expect(phase(game)).toBe('faceoffAnswer');
+    send(game, reveal(2));
+    expect(ctx(game).controllingTeam).toBe('home');
+  });
+
+  it('alternates to new players while both sides keep missing', () => {
+    const game = started();
+    send(game, 'HOST_OPEN_BUZZER', { type: 'BUZZ', playerId: 'h1' });
+    const order = [active(game)];
+    for (let i = 0; i < 4; i++) {
+      send(game, 'HOST_STRIKE');
+      order.push(active(game));
+    }
+    expect(order).toEqual(['h1', 'a1', 'h2', 'a2', 'h3']);
+    send(game, reveal(1));
+    expect(ctx(game).controllingTeam).toBe('home');
+    expect(ctx(game).strikes).toBe(0);
+  });
+
+  it('only lets the winning team choose play or pass', () => {
+    const game = started();
+    send(game, 'HOST_OPEN_BUZZER', { type: 'BUZZ', playerId: 'h1' }, reveal(0));
+    send(game, { type: 'PASS', playerId: 'a1' });
+    expect(phase(game)).toBe('controlDecision');
+    send(game, { type: 'PASS', playerId: 'h3' });
+    expect(phase(game)).toBe('play');
+    expect(ctx(game).controllingTeam).toBe('away');
+  });
+
+  it('can swap a bad question before the buzzer opens', () => {
+    const game = started();
+    send(game, { type: 'HOST_SKIP_QUESTION', question: question('Better') });
+    expect(ctx(game).currentQuestion?.prompt).toBe('Better');
+    expect(ctx(game).roundNumber).toBe(1);
+  });
+});
+
+describe('play', () => {
+  it('moves through the lineup and skips players who dropped out', () => {
+    const game = playing();
+    expect(active(game)).toBe('h2');
+    send(game, { type: 'PLAYER_PRESENCE', playerId: 'h3', connected: false });
+    send(game, 'HOST_STRIKE');
+    expect(active(game)).toBe('h1');
+  });
+
+  it('ignores taps on a revealed slot instead of using up the turn', () => {
+    const game = playing();
+    send(game, reveal(0), reveal(9));
+    expect(active(game)).toBe('h2');
+    expect(ctx(game).boardBank).toBe(30);
+  });
+
+  it('accepts one answer at a time, only from the active player', () => {
+    const game = playing();
+    send(
+      game,
+      { type: 'SUBMIT_ANSWER', playerId: 'h3', text: 'sneaky' },
+      { type: 'SUBMIT_ANSWER', playerId: 'h2', text: 'one' },
+      { type: 'SUBMIT_ANSWER', playerId: 'h2', text: 'two' },
+    );
+    expect(ctx(game).submission?.text).toBe('one');
+    send(game, 'HOST_STRIKE');
+    expect(ctx(game).submission).toBeNull();
+  });
+
+  it('ignores a judge result for an answer that was already handled', () => {
+    const game = playing();
+    send(game, { type: 'SUBMIT_ANSWER', playerId: 'h2', text: 'one' });
+    const stale = ctx(game).submission!.id;
+    send(game, 'HOST_STRIKE', {
+      type: 'SUBMIT_ANSWER',
+      playerId: 'h3',
+      text: 'two',
+    });
+    const suggestion = { slot: 1, source: 'ai', confidence: 'high' } as const;
+    send(game, { type: 'JUDGE_RESULT', submissionId: stale, suggestion });
+    expect(ctx(game).submission).toMatchObject({
+      text: 'two',
+      status: 'judging',
     });
   });
 
-  describe('host disconnect', () => {
-    it('tears the room down from any state', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor);
-
-      actor.send({ type: 'CLIENT_DISCONNECTED', role: 'host' });
-
-      expect(actor.getSnapshot().value).toBe('closed');
-      expect(actor.getSnapshot().status).toBe('done');
+  it('lets the host pick who answers and rearrange a team mid-round', () => {
+    const game = playing();
+    send(game, { type: 'HOST_SET_ACTIVE_PLAYER', playerId: 'h1' });
+    expect(active(game)).toBe('h1');
+    send(game, {
+      type: 'HOST_MOVE_PLAYER',
+      playerId: 'h3',
+      teamId: 'home',
+      index: 0,
     });
-
-    it('a board or player disconnect does not tear the room down', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor);
-
-      actor.send({ type: 'CLIENT_DISCONNECTED', role: 'board' });
-      actor.send({
-        type: 'CLIENT_DISCONNECTED',
-        role: 'player',
-        teamId: 'away',
-      });
-
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: 'awaitingGuess' },
-      });
-      expect(actor.getSnapshot().context.presence.board).toBe(false);
-      expect(actor.getSnapshot().context.presence.players.away).toBe(false);
-    });
-
-    it('tears the room down from fast money too', () => {
-      const actor = makeActor();
-      reachFastMoney(actor);
-
-      actor.send({ type: 'CLIENT_DISCONNECTED', role: 'host' });
-
-      expect(actor.getSnapshot().value).toBe('closed');
-      expect(actor.getSnapshot().status).toBe('done');
-    });
+    expect(active(game)).toBe('h1');
+    send(game, { type: 'HOST_REMOVE_PLAYER', playerId: 'h1' });
+    expect(active(game)).toBe('h2');
   });
 
-  describe('host overrides', () => {
-    it('HOST_AWARD_BUZZ assigns the buzz when no player buzzes', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-
-      actor.send({ type: 'HOST_AWARD_BUZZ', teamId: 'away' });
-      expect(actor.getSnapshot().context.answeringTeam).toBe('away');
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { faceoff: 'firstAnswer' },
-      });
-    });
-
-    it('HOST_PLAY drives play without a player client', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 });
-
-      actor.send({ type: 'HOST_PLAY' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: 'awaitingGuess' },
-      });
-      expect(actor.getSnapshot().context.controllingTeam).toBe('home');
-    });
-
-    it('HOST_PASS flips control without a player client', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 });
-
-      actor.send({ type: 'HOST_PASS' });
-      expect(actor.getSnapshot().value).toEqual({
-        roundActive: { play: 'awaitingGuess' },
-      });
-      expect(actor.getSnapshot().context.controllingTeam).toBe('away');
+  it('awards the bank for a cleared board', () => {
+    const game = playing();
+    send(game, reveal(1), reveal(2));
+    expect(phase(game)).toBe('roundOver');
+    expect(ctx(game).teams.home.score).toBe(60);
+    expect(ctx(game).lastAward).toEqual({
+      teamId: 'home',
+      points: 60,
+      stolen: false,
     });
   });
+});
 
-  describe('fast money', () => {
-    it('reaching the target routes into fast money, not straight to game over', () => {
-      const actor = makeActor();
-      reachFastMoney(actor);
+describe('steal', () => {
+  const stealing = () => {
+    const game = playing();
+    send(game, 'HOST_STRIKE', 'HOST_STRIKE', 'HOST_STRIKE');
+    return game;
+  };
 
-      expect(actor.getSnapshot().value).toEqual({ fastMoney: 'setup' });
-      expect(actor.getSnapshot().context.winner).toBe('away');
-    });
-
-    it('runs both players and wins on a combined total >= 200', () => {
-      const actor = makeActor();
-      reachFastMoney(actor);
-      actor.send({ type: 'HOST_START_FAST_MONEY', questions: fmQuestions() });
-      expect(actor.getSnapshot().value).toEqual({
-        fastMoney: { player1: 'answering' },
-      });
-
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({ type: 'HOST_FM_SUBMIT_ANSWERS', slots: [0, 0, 0, 0, 0] }); // 40*5 = 200
-      expect(actor.getSnapshot().value).toEqual({
-        fastMoney: { player1: 'reveal' },
-      });
-
-      actor.send({ type: 'HOST_FM_CONTINUE' });
-      expect(actor.getSnapshot().value).toEqual({
-        fastMoney: { player2: 'answering' },
-      });
-
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({ type: 'HOST_FM_SUBMIT_ANSWERS', slots: [1, 1, 1, 1, 1] }); // 30*5 = 150
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toBe('gameOver');
-      expect(snapshot.context.fastMoney?.total).toBe(350);
-      expect(snapshot.context.fastMoney?.won).toBe(true);
-    });
-
-    it('loses when the combined total is under 200', () => {
-      const actor = makeActor();
-      reachFastMoney(actor);
-      actor.send({ type: 'HOST_START_FAST_MONEY', questions: fmQuestions() });
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({
-        type: 'HOST_FM_SUBMIT_ANSWERS',
-        slots: [2, 2, null, null, null],
-      }); // 20 + 20 = 40
-      actor.send({ type: 'HOST_FM_CONTINUE' });
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({
-        type: 'HOST_FM_SUBMIT_ANSWERS',
-        slots: [1, null, null, null, null],
-      }); // 30
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.value).toBe('gameOver');
-      expect(snapshot.context.fastMoney?.total).toBe(70);
-      expect(snapshot.context.fastMoney?.won).toBe(false);
-    });
-
-    it('scores a duplicate player-2 answer as zero', () => {
-      const actor = makeActor();
-      reachFastMoney(actor);
-      actor.send({ type: 'HOST_START_FAST_MONEY', questions: fmQuestions() });
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({
-        type: 'HOST_FM_SUBMIT_ANSWERS',
-        slots: [0, null, null, null, null],
-      }); // 40
-      actor.send({ type: 'HOST_FM_CONTINUE' });
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({
-        type: 'HOST_FM_SUBMIT_ANSWERS',
-        slots: [0, null, null, null, null],
-      }); // duplicate of player-1 -> 0
-
-      const snapshot = actor.getSnapshot();
-      expect(snapshot.context.fastMoney?.total).toBe(40);
-      expect(snapshot.context.fastMoney?.won).toBe(false);
-    });
-
-    it('auto-closes each answering window on its timer', () => {
-      vi.useFakeTimers();
-      try {
-        const actor = makeActor();
-        reachFastMoney(actor);
-        actor.send({ type: 'HOST_START_FAST_MONEY', questions: fmQuestions() });
-
-        expect(actor.getSnapshot().value).toEqual({
-          fastMoney: { player1: 'answering' },
-        });
-        vi.advanceTimersByTime(15000);
-        expect(actor.getSnapshot().value).toEqual({
-          fastMoney: { player1: 'entry' },
-        });
-
-        actor.send({ type: 'HOST_FM_SUBMIT_ANSWERS', slots: [0, 0, 0, 0, 0] });
-        actor.send({ type: 'HOST_FM_CONTINUE' });
-        expect(actor.getSnapshot().value).toEqual({
-          fastMoney: { player2: 'answering' },
-        });
-
-        vi.advanceTimersByTime(20000);
-        expect(actor.getSnapshot().value).toEqual({
-          fastMoney: { player2: 'entry' },
-        });
-      } finally {
-        vi.useRealTimers();
-      }
-    });
+  it('goes to the top of the other lineup after three strikes', () => {
+    const game = stealing();
+    expect(phase(game)).toBe('steal');
+    expect(active(game)).toBe('a1');
   });
 
-  describe('outbound notifications', () => {
-    it('sends NOTIFY_PRESENCE_CHANGED on connect', () => {
-      const actor = makeActor();
-      actor.send({ type: 'CLIENT_CONNECTED', role: 'host' });
+  it('awards everything on a confirmed steal', () => {
+    const game = stealing();
+    send(game, reveal(1), 'HOST_CONFIRM_STEAL');
+    expect(ctx(game).teams.away.score).toBe(50);
+    expect(ctx(game).lastAward?.stolen).toBe(true);
+    expect(phase(game)).toBe('roundReveal');
+    send(game, reveal(2));
+    expect(phase(game)).toBe('roundOver');
+  });
 
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_PRESENCE_CHANGED',
-        presence: actor.getSnapshot().context.presence,
-      });
-    });
+  it('can be undone before it is confirmed', () => {
+    const game = stealing();
+    send(game, reveal(1), 'HOST_CANCEL_STEAL');
+    expect(phase(game)).toBe('steal');
+    expect(ctx(game).currentQuestion?.answers[1].revealed).toBe(false);
+  });
 
-    it('sends NOTIFY_TEAM_NAME_SET when the host sets a team name', () => {
-      const actor = makeActor();
-      actor.send({
-        type: 'HOST_SET_TEAM_NAME',
-        teamId: 'home',
-        name: 'Home Team',
-      });
+  it('leaves the bank with the controlling team when it fails', () => {
+    const game = stealing();
+    send(game, 'HOST_STRIKE');
+    expect(ctx(game).teams.home.score).toBe(30);
+  });
+});
 
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_TEAM_NAME_SET',
-        teamId: 'home',
-        name: 'Home Team',
-      });
-    });
-
-    it('sends a redacted NOTIFY_ROUND_STARTED (prompt + answerCount, no answer text/points)', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({
-        type: 'HOST_START_GAME',
-        question: makeQuestion('Face-off question'),
-      });
-
-      const notification = socketState.received.find(
-        (e) => e.type === 'NOTIFY_ROUND_STARTED',
+describe('rounds', () => {
+  it('rotates the face-off pair and multiplies later rounds', () => {
+    const game = playing();
+    const pairs: (string | null)[][] = [];
+    const scores: number[] = [];
+    send(game, reveal(1), reveal(2));
+    for (let i = 0; i < 3; i++) {
+      send(game, { type: 'HOST_NEXT_ROUND', question: question() });
+      const { teams } = boardView(ctx(game), phase(game));
+      pairs.push([teams.home.upNextId, teams.away.upNextId]);
+      const before = ctx(game).teams.home.score;
+      send(
+        game,
+        { type: 'HOST_OPEN_BUZZER' },
+        { type: 'HOST_AWARD_BUZZ', teamId: 'home' },
+        reveal(0),
+        'HOST_PLAY',
+        reveal(1),
+        reveal(2),
       );
-      expect(notification).toEqual({
-        type: 'NOTIFY_ROUND_STARTED',
-        roundNumber: 1,
-        prompt: 'Face-off question',
-        answerCount: 3,
-      });
-      expect(notification).not.toHaveProperty('answers');
-      expect(notification).not.toHaveProperty('text');
-      expect(notification).not.toHaveProperty('points');
+      scores.push(ctx(game).teams.home.score - before);
+    }
+    expect(pairs).toEqual([
+      ['h2', 'a2'],
+      ['h3', 'a1'],
+      ['h1', 'a2'],
+    ]);
+    expect(scores).toEqual([60, 120, 180]);
+  });
+
+  it('survives the host dropping and ends only when told to', () => {
+    const game = playing();
+    send(game, { type: 'DISPLAY_PRESENCE', role: 'host', connected: false });
+    expect(phase(game)).toBe('play');
+    send(game, 'HOST_END_GAME');
+    expect(game.getSnapshot().status).toBe('done');
+  });
+});
+
+describe('fast money', () => {
+  beforeEach(() => void vi.useFakeTimers());
+  afterEach(() => void vi.useRealTimers());
+
+  const begin = () => {
+    const game = wonBy();
+    send(game, {
+      type: 'HOST_START_FAST_MONEY',
+      questions: fmQuestions,
+      playerIds: ['h1', 'h2'],
     });
+    return game;
+  };
+  const answer = (playerId: string, questionIndex: number, text: string) =>
+    ({ type: 'SUBMIT_FM_ANSWER', playerId, questionIndex, text }) as GameEvent;
+  const setAndReveal = (game: Game, slots: (number | null)[]) =>
+    slots.forEach((slot, questionIndex) =>
+      send(
+        game,
+        { type: 'HOST_FM_SET_SLOT', questionIndex, slot },
+        { type: 'HOST_FM_REVEAL', questionIndex },
+      ),
+    );
 
-    it('sends NOTIFY_BUZZED with the buzzing team', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'away' });
-
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_BUZZED',
-        teamId: 'away',
-      });
+  it('only accepts players from the winning team', () => {
+    const game = wonBy();
+    send(game, {
+      type: 'HOST_START_FAST_MONEY',
+      questions: fmQuestions,
+      playerIds: ['h1', 'a1'],
     });
+    expect(phase(game)).toBe('fmSetup');
+  });
 
-    it('sends NOTIFY_ANSWER_REVEALED with the correct slot text/points', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 0 });
+  it('runs each clock for its own length', () => {
+    const game = begin();
+    send(game, 'HOST_FM_START_CLOCK');
+    vi.advanceTimersByTime(29_900);
+    expect(phase(game)).toBe('fmAnswering');
+    vi.advanceTimersByTime(200);
+    expect(phase(game)).toBe('fmReview');
+    setAndReveal(game, [null, null, null, null, null]);
+    send(game, 'HOST_FM_CONTINUE', 'HOST_FM_START_CLOCK');
+    vi.advanceTimersByTime(34_900);
+    expect(phase(game)).toBe('fmAnswering');
+    vi.advanceTimersByTime(200);
+    expect(phase(game)).toBe('fmReview');
+  });
 
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_ANSWER_REVEALED',
-        slotIndex: 0,
-        text: 'first',
-        points: 30,
-      });
+  it('stops the clock early once all five are answered', () => {
+    const game = begin();
+    send(game, 'HOST_FM_START_CLOCK', answer('h2', 0, 'wrong player'));
+    for (let i = 0; i < 5; i++) send(game, answer('h1', i, 'alpha'));
+    expect(phase(game)).toBe('fmReview');
+    expect(ctx(game).clock).toBeNull();
+  });
+
+  it('turns away a repeat, scores matched repeats as zero, and settles', () => {
+    const game = begin();
+    send(game, 'HOST_FM_START_CLOCK', answer('h1', 0, 'Alpha'));
+    send(game, 'HOST_FM_END_ANSWERING');
+    setAndReveal(game, [0, 0, 0, 0, null]); // 160
+    send(game, 'HOST_FM_CONTINUE', 'HOST_FM_START_CLOCK');
+    send(game, answer('h2', 0, 'the alphas'));
+    expect(sent.at(-1)).toMatchObject({ cue: 'fmDuplicate', questionIndex: 0 });
+    expect(ctx(game).fastMoney?.entries[1][0].status).toBe('empty');
+    send(game, 'HOST_FM_END_ANSWERING');
+    setAndReveal(game, [0, 1, null, null, null]);
+    expect(boardView(ctx(game), phase(game)).fastMoney?.total).toBe(185);
+    send(game, 'HOST_FM_CONTINUE');
+    expect(phase(game)).toBe('gameOver');
+    expect(ctx(game).fastMoney?.won).toBe(false);
+  });
+
+  it('keeps the host’s choice when the judge answers late', () => {
+    const game = begin();
+    send(game, 'HOST_FM_START_CLOCK', answer('h1', 0, 'hmm'));
+    const id = ctx(game).fastMoney!.entries[0][0].id!;
+    send(
+      game,
+      'HOST_FM_END_ANSWERING',
+      { type: 'HOST_FM_SET_SLOT', questionIndex: 0, slot: 1 },
+      {
+        type: 'JUDGE_RESULT',
+        submissionId: id,
+        suggestion: { slot: 0, source: 'ai', confidence: 'high' },
+      },
+    );
+    expect(ctx(game).fastMoney?.entries[0][0].slot).toBe(1);
+  });
+
+  it('can start over with the same players', () => {
+    const game = wonBy();
+    send(game, 'HOST_SKIP_FAST_MONEY', 'HOST_PLAY_AGAIN');
+    expect(phase(game)).toBe('lobby');
+    expect(ctx(game).teams.home.score).toBe(0);
+    expect(ctx(game).lineup.home).toEqual(HOME);
+  });
+});
+
+describe('what each screen may see', () => {
+  const views = (game: Game) =>
+    JSON.stringify([
+      boardView(ctx(game), phase(game)),
+      ...[...HOME, ...AWAY].map((id) => playerView(ctx(game), phase(game), id)),
+    ]);
+
+  it('never sends unrevealed answers or suggestions to anyone but the host', () => {
+    const game = playing();
+    send(game, { type: 'SUBMIT_ANSWER', playerId: 'h2', text: 'guess' });
+    send(game, {
+      type: 'JUDGE_RESULT',
+      submissionId: ctx(game).submission!.id,
+      suggestion: { slot: 1, source: 'ai', confidence: 'high' },
     });
+    const others = views(game);
+    expect(others).toContain('first');
+    expect(others).not.toContain('second');
+    expect(others).not.toContain('third');
+    expect(others).not.toContain('suggestion');
+    const host = hostView(ctx(game), phase(game), 'ready');
+    expect(JSON.stringify(host)).toContain('third');
+  });
 
-    it('sends NOTIFY_STRIKE with the updated strike count', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor);
+  it('hides the question until the buzzer opens', () => {
+    const game = lobby();
+    send(game, { type: 'HOST_START_GAME', question: question('Secret') });
+    expect(views(game)).not.toContain('Secret');
+    send(game, 'HOST_OPEN_BUZZER');
+    expect(views(game)).toContain('Secret');
+  });
 
-      actor.send({ type: 'HOST_STRIKE' });
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_STRIKE',
-        strikes: 1,
-      });
-
-      actor.send({ type: 'HOST_STRIKE' });
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_STRIKE',
-        strikes: 2,
-      });
-    });
-
-    it('sends NOTIFY_ROUND_ENDED with the teams when the round ends', () => {
-      const actor = makeActor();
-      startAndReachPlay(actor); // home controls, slot 0 (30) revealed, boardBank=30
-
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 1 }); // +20 => 50
-      actor.send({ type: 'HOST_REVEAL_ANSWER', slotIndex: 2 }); // +10 => 60, board complete
-
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_ROUND_ENDED',
-        teams: actor.getSnapshot().context.teams,
-      });
-    });
-
-    it('sends NOTIFY_ANSWER_WRONG naming the team that just struck, not the post-flip team', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-
-      // firstAnswer branch: flipAnsweringTeam changes answeringTeam
-      // home -> away, but the notify must still report 'home' as the team
-      // that struck.
-      actor.send({ type: 'HOST_MARK_WRONG' });
-      expect(actor.getSnapshot().context.answeringTeam).toBe('away');
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_ANSWER_WRONG',
-        answeringTeam: 'home',
-      });
-    });
-
-    it('sends NOTIFY_ANSWER_WRONG naming the striking team in the non-flipping (giveControlToOther) branch', () => {
-      const actor = makeActor();
-      connectEveryone(actor);
-      setUpTeams(actor);
-      actor.send({ type: 'HOST_START_GAME', question: makeQuestion() });
-      actor.send({ type: 'HOST_OPEN_BUZZER' });
-      actor.send({ type: 'BUZZ', teamId: 'home' });
-      actor.send({ type: 'HOST_MARK_CORRECT', slotIndex: 2 }); // home: 10, not #1 -> secondAnswer, away's turn
-      socketState.received = [];
-
-      // secondAnswer branch, firstTeamHasAnswer guard true (home already
-      // recorded) -> giveControlToOther, no flip. Notify must still name
-      // 'away' as the team that struck.
-      actor.send({ type: 'HOST_MARK_WRONG' });
-      expect(actor.getSnapshot().context.answeringTeam).toBe('away');
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_ANSWER_WRONG',
-        answeringTeam: 'away',
-      });
-    });
-
-    it('sends NOTIFY_GAME_OVER with the winner once fast money resolves', () => {
-      const actor = makeActor();
-      reachFastMoney(actor);
-      actor.send({ type: 'HOST_START_FAST_MONEY', questions: fmQuestions() });
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({ type: 'HOST_FM_SUBMIT_ANSWERS', slots: [0, 0, 0, 0, 0] });
-      actor.send({ type: 'HOST_FM_CONTINUE' });
-      actor.send({ type: 'HOST_FM_END_ANSWERING' });
-      actor.send({ type: 'HOST_FM_SUBMIT_ANSWERS', slots: [1, 1, 1, 1, 1] });
-
-      expect(socketState.received).toContainEqual({
-        type: 'NOTIFY_GAME_OVER',
-        winner: 'away',
-      });
-    });
+  it('hides player 1’s Fast Money answers and prompts from player 2', () => {
+    const game = wonBy();
+    send(
+      game,
+      {
+        type: 'HOST_START_FAST_MONEY',
+        questions: fmQuestions,
+        playerIds: ['h1', 'h2'],
+      },
+      'HOST_FM_START_CLOCK',
+      {
+        type: 'SUBMIT_FM_ANSWER',
+        playerId: 'h1',
+        questionIndex: 0,
+        text: 'zebra',
+      },
+      'HOST_FM_END_ANSWERING',
+    );
+    expect(views(game)).not.toContain('zebra');
+    for (let questionIndex = 0; questionIndex < 5; questionIndex++) {
+      send(game, { type: 'HOST_FM_REVEAL', questionIndex });
+    }
+    expect(views(game)).toContain('zebra');
+    send(game, 'HOST_FM_CONTINUE');
+    expect(views(game)).not.toMatch(/zebra|FM0/);
+    send(game, 'HOST_FM_START_CLOCK');
+    expect(views(game)).not.toContain('zebra');
+    const prompts = (id: string) =>
+      playerView(ctx(game), phase(game), id).fastMoney;
+    expect(prompts('h2')?.[0].prompt).toBe('FM0');
+    expect(prompts('h1')).toBeNull();
   });
 });
